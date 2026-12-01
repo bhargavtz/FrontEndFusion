@@ -108,72 +108,17 @@ export default function ForAiPage() {
         </p>
       </div>
 
-      <section className="domain" aria-labelledby="mentor">
-        <div className="domain__head">
-          <h2 id="mentor">The mentor skill</h2>
-          <p>
-            Install this skill into any Agent Skills-compatible assistant, then
-            give the agent a link. It explains the project to a developer with
-            real file paths, real commands, and no invented APIs.
-          </p>
-        </div>
-        <ul className="rows">
-          <li>
-            <a
-              className="row"
-              href="/ai/skills/frontendfusion-mentor/SKILL.md"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <span className="row__main">
-                <span className="row__title">Installable skill</span>
-                <span className="row__desc">
-                  frontendfusion-mentor — teach and onboard a developer from a link.
-                </span>
-              </span>
-              <span className="row__meta">
-                <code>SKILL.md</code>
-              </span>
-            </a>
-          </li>
-          <li>
-            <a
-              className="row"
-              href="/ai/skills/frontendfusion-mentor/INSTALL.md"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <span className="row__main">
-                <span className="row__title">Install guide</span>
-                <span className="row__desc">
-                  Claude Code, Cursor, Copilot, Windsurf, and generic agents.
-                </span>
-              </span>
-              <span className="row__meta">
-                <code>INSTALL.md</code>
-              </span>
-            </a>
-          </li>
-        </ul>
-        <p className="muted">Skill link to give an agent:</p>
-        <pre className="plain-pre">
-          <code>https://frontendfusion.pages.dev/ai/skills/frontendfusion-mentor/SKILL.md</code>
-        </pre>
-        <p className="muted">Example request after installing:</p>
-        <pre className="plain-pre">
-          <code>{`Use the frontendfusion-mentor skill. Here is a link:
-https://frontendfusion.pages.dev/technologies/better-auth
-
-Explain this to a developer who wants to add Better Auth to a project.
-Teach the mental model, the data contract, the design rules, and how to verify.`}</code>
-        </pre>
-      </section>
+      <p className="next-link">
+        Looking for installable agent skills?{" "}
+        <Link href="/skills">Browse the skills catalog</Link> and install one or
+        all with <code>npx skills add bhargavtz/FrontEndFusion</code>.
+      </p>
 
       <section className="domain" aria-labelledby="files">
         <div className="domain__head">
           <h2 id="files">What&apos;s inside</h2>
           <p>
-            Six files, one skill folder, and a token export. Download them from{" "}
+            Six context files and a token export. Download them from{" "}
             <code>/ai/</code> or read the{" "}
             <Link href="/ai/README.md">installation guide</Link>.
           </p>
@@ -204,8 +149,8 @@ Teach the mental model, the data contract, the design rules, and how to verify.`
         <div className="domain__head">
           <h2 id="install">Install it</h2>
           <p>
-            Pick the tool you use. The same master context works everywhere; the
-            skill folder is for agents that support the Agent Skills format.
+            Pick the tool you use. The same master context works everywhere. For installable
+            skills, see the <Link href="/skills">skills catalog</Link>.
           </p>
         </div>
         <ul className="rows">
@@ -230,14 +175,6 @@ Teach the mental model, the data contract, the design rules, and how to verify.`
             download
           >
             Download the full kit (.zip)
-          </a>{" "}
-          <a
-            className="btn btn--ghost"
-            href="/ai/skills/frontendfusion/SKILL.md"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Download the skill
           </a>{" "}
           <a
             className="btn btn--ghost"

@@ -21,7 +21,7 @@ export const navItems: NavItem[] = [
   { label: "Practice", href: "/practice" },
   { label: "Projects", href: "/projects" },
   { label: "AI Development", href: "/ai" },
-  { label: "Agent Skill", href: "/for-ai" },
+  { label: "Skills", href: "/skills" },
   { label: "Resources", href: "/resources" },
 ];
 
