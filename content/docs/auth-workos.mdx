@@ -1,0 +1,249 @@
+---
+title: "WorkOS AuthKit and Enterprise SSO"
+description: "Ship hosted authentication with AuthKit, then add SAML, OIDC, and SCIM provisioning for enterprise customers."
+category: "Auth"
+order: 512
+---
+
+# WorkOS AuthKit and Enterprise SSO
+
+WorkOS splits authentication into two layers that are easy to confuse. AuthKit is the hosted sign-in product for everyone: it renders the login page, handles passwords and social providers, and hands your app a sealed session cookie. The standalone SSO and Directory Sync APIs are the enterprise layer: a customer's identity provider authenticates their people, and their directory provisions and deprovisions accounts.
+
+That split is the mental model. AuthKit replaces the login form you would otherwise build, but it does not replace your authorization model. SSO tells you which organization a user belongs to; your app still decides what that user may do inside it. And SCIM provisioning tells you who should exist; it does not retroactively revoke a session unless you act on the event.
+
+## Wiring AuthKit into the App Router
+
+Install the SDK, set the environment variables, and let the SDK own the callback exchange and cookie encryption. The cookie password must be at least 32 characters and must be stable across deploys — rotating it signs every user out. Keep the API key server-only; the redirect URI is public by design and needs the `NEXT_PUBLIC_` prefix so proxy and edge code can read it.
+
+```bash
+npm install @workos-inc/authkit-nextjs
+# .env.local
+# WORKOS_API_KEY=sk_...
+# WORKOS_CLIENT_ID=client_...
+# WORKOS_COOKIE_PASSWORD=$(openssl rand -base64 32)
+# NEXT_PUBLIC_WORKOS_REDIRECT_URI=http://localhost:3000/callback
+```
+
+Proxy is required because it refreshes the session and decides which routes are reachable without one. With `authkitProxy` in middleware-auth mode, every matched route is protected unless it appears in `unauthenticatedPaths`. The callback route must match the redirect URI configured in the WorkOS dashboard exactly.
+
+```ts
+// proxy.ts
+import { authkitProxy } from "@workos-inc/authkit-nextjs";
+
+export default authkitProxy({
+  middlewareAuth: {
+    enabled: true,
+    unauthenticatedPaths: ["/", "/pricing", "/login"],
+  },
+});
+
+export const config = {
+  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+};
+```
+
+```ts
+// app/callback/route.ts
+import { handleAuth } from "@workos-inc/authkit-nextjs";
+
+// Exchanges the code, sets the encrypted session cookie, then redirects
+export const GET = handleAuth({ returnPathname: "/dashboard" });
+```
+
+```tsx
+// app/layout.tsx
+import { AuthKitProvider } from "@workos-inc/authkit-nextjs/components";
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>
+        <AuthKitProvider>{children}</AuthKitProvider>
+      </body>
+    </html>
+  );
+}
+```
+
+On the server, `withAuth` reads the session and can force a redirect. In a client component, `useAuth` gives you the same user for rendering, but the object is a convenience for UI — never use it as the authorization decision for a mutation.
+
+```tsx
+// app/dashboard/page.tsx
+import { withAuth } from "@workos-inc/authkit-nextjs";
+
+export default async function DashboardPage() {
+  const { user, organizationId, role } = await withAuth({ ensureSignedIn: true });
+
+  return (
+    <main>
+      <h1>Welcome back, {user.firstName ?? user.email}</h1>
+      <p>
+        Organization {organizationId} · role {role ?? "member"}
+      </p>
+    </main>
+  );
+}
+```
+
+Sign-out should be a server action so the SDK can clear the cookie and redirect through WorkOS. If no sign-out URI is configured in the dashboard, users see an error at the end of the flow.
+
+```tsx
+import { signOut } from "@workos-inc/authkit-nextjs";
+
+export function SignOutButton() {
+  return (
+    <form
+      action={async () => {
+        "use server";
+        await signOut();
+      }}
+    >
+      <button type="submit">Sign out</button>
+    </form>
+  );
+}
+```
+
+## Enterprise SSO, directory sync, and SCIM
+
+When a customer brings their own IdP, you redirect to a WorkOS authorization URL scoped to their organization, then exchange the returned code for a normalized profile. WorkOS handles the SAML and OIDC differences; your app receives one profile shape either way. Use the organization ID, not the email domain, to decide which tenant the user belongs to. Guest users and acquired domains make domain-based matching unsafe.
+
+```ts
+// app/sso/route.ts
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { WorkOS } from "@workos-inc/node";
+
+const workos = new WorkOS(process.env.WORKOS_API_KEY);
+
+export async function GET(request: Request) {
+  const organization = new URL(request.url).searchParams.get("organization");
+  if (!organization) redirect("/login");
+
+  const state = crypto.randomUUID();
+  (await cookies()).set("sso_state", state, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax",
+    path: "/",
+    maxAge: 600,
+  });
+
+  const url = workos.sso.getAuthorizationUrl({
+    clientId: process.env.WORKOS_CLIENT_ID!,
+    redirectUri: `${process.env.APP_ORIGIN}/sso/callback`,
+    organization,
+    state,
+  });
+
+  redirect(url);
+}
+```
+
+```ts
+// app/sso/callback/route.ts
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { WorkOS } from "@workos-inc/node";
+
+const workos = new WorkOS(process.env.WORKOS_API_KEY);
+
+export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const code = url.searchParams.get("code");
+  const state = url.searchParams.get("state");
+  const expected = (await cookies()).get("sso_state")?.value;
+
+  if (!code || !state || state !== expected) redirect("/login?error=sso");
+
+  const { profile } = await workos.sso.getProfileAndToken({
+    code,
+    clientId: process.env.WORKOS_CLIENT_ID!,
+  });
+
+  // The profile must belong to the organization you started the flow for.
+  // Do not infer tenancy from the email domain.
+  if (!profile.organizationId) redirect("/login?error=no-org");
+
+  // Look up or just-in-time provision the user, scoped to profile.organizationId,
+  // then issue your own session or hand off to AuthKit.
+  redirect("/dashboard");
+}
+```
+
+Directory Sync is the provisioning channel. The customer's IdP pushes users and groups to WorkOS over SCIM, and WorkOS emits events such as `dsync.user.created`, `dsync.user.updated`, and `dsync.user.deleted`. Subscribe to those events instead of polling the directory API. On a delete, disable the local user and delete their sessions immediately; waiting for the next login leaves a departed employee with access until their cookie expires. If you need to reconcile a directory manually, `workos.directorySync.listUsers({ directory })` pages through the same data.
+
+## Security and tenancy notes
+
+**Redirect URIs.** WorkOS only returns to registered URIs, but your own `returnPathname` handling can still be an open redirect if you forward a query parameter. Allowlist post-login paths.
+
+**State and nonce.** For the standalone SSO flow, bind the `state` value to an HttpOnly cookie and compare it in constant time. Without it, an attacker can replay a callback into another browser session.
+
+**Session encryption.** AuthKit seals its cookie with `WORKOS_COOKIE_PASSWORD`. Treat that value like a signing key: store it in a secret manager, never in the client bundle, and plan a rotation that accepts the forced re-login.
+
+**Roles.** `role` from `withAuth` reflects the WorkOS organization membership at read time. For destructive actions, re-check the role from your database or the WorkOS API at the moment of the action rather than trusting a value cached in the session for days.
+
+**Deprovisioning.** SCIM removes access only if you consume the events. Pair `dsync.user.deleted` with session deletion, API token revocation, and removal from organization-scoped resources.
+
+**Just-in-time provisioning.** JIT is convenient but creates accounts for anyone the IdP authenticates. If the customer expects invitations and approvals, prefer SCIM and reject unknown users instead of provisioning them silently.
+
+## Checklist
+
+- Callback route matches the dashboard redirect URI byte for byte, including trailing slashes.
+- `WORKOS_COOKIE_PASSWORD` is at least 32 characters and identical across all instances.
+- Every protected page calls `withAuth({ ensureSignedIn: true })` or sits behind middleware auth.
+- Organization ID is validated on every SSO callback; email domain is never used for tenancy.
+- `dsync.user.deleted` disables the user and deletes sessions, not just the directory row.
+- Post-login redirects are validated against an allowlist.
+- Client components use `useAuth` for display only; mutations authorize on the server.
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>AuthKit handoff</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 30px; font-family: ui-sans-serif, system-ui, sans-serif; background: #f6f4ef; color: #22201c; }
+    h1 { font-size: 1.05rem; margin: 0 0 24px; letter-spacing: .01em; }
+    .flow { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: stretch; }
+    .step { position: relative; background: #fffdf8; border: 1px solid #ded7c9; border-radius: 10px; padding: 16px; }
+    .step span { display: inline-flex; width: 24px; height: 24px; align-items: center; justify-content: center; border-radius: 50%; background: #22201c; color: #fffdf8; font-size: .72rem; margin-bottom: 12px; }
+    .step h2 { font-size: .9rem; margin: 0 0 6px; }
+    .step p { font-size: .78rem; line-height: 1.5; margin: 0; color: #6a6358; }
+    .step::after { content: "→"; position: absolute; right: -14px; top: 50%; transform: translateY(-50%); color: #a89e8c; }
+    .step:last-child::after { content: ""; }
+    .note { margin-top: 22px; font-size: .78rem; color: #6a6358; }
+  </style>
+</head>
+<body>
+  <h1>Who holds the password?</h1>
+  <div class="flow">
+    <div class="step">
+      <span>1</span>
+      <h2>Your app</h2>
+      <p>Redirects to AuthKit with an organization hint.</p>
+    </div>
+    <div class="step">
+      <span>2</span>
+      <h2>AuthKit</h2>
+      <p>Renders sign-in, verifies credentials or the customer IdP.</p>
+    </div>
+    <div class="step">
+      <span>3</span>
+      <h2>Callback</h2>
+      <p>Exchanges the code and seals a session cookie.</p>
+    </div>
+    <div class="step">
+      <span>4</span>
+      <h2>Your app</h2>
+      <p>Authorizes against the organization on the server.</p>
+    </div>
+  </div>
+  <p class="note">WorkOS never becomes your authorization model — it only proves identity and membership.</p>
+</body>
+</html>
+```
+
+The fastest way to break this integration is to treat a client-side user object as authorization, or to validate tenancy by email domain. Both mistakes look fine in a demo and fail in the first enterprise security review.

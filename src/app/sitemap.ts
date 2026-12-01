@@ -19,6 +19,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     "/roadmaps",
     "/practice",
     "/ai",
+    "/for-ai",
     "/projects",
     "/snippets",
     "/docs",

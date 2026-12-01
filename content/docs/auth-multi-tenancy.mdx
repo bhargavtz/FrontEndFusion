@@ -1,0 +1,213 @@
+---
+title: "Multi-Tenancy and Tenant Isolation"
+description: "A tenant boundary is an authorization boundary: the tenant must come from the verified session, and every query must be scoped before it touches a row."
+category: "Auth"
+order: 505
+---
+
+# Multi-Tenancy and Tenant Isolation
+
+Multi-tenancy is usually introduced as a data-model decision — one database or many, shared schema or separate. The data model matters less than the invariant it is supposed to protect:
+
+> No request may ever read or write a row belonging to a tenant the actor is not a member of.
+
+Every leak in a multi-tenant product is a violation of that sentence, and almost all of them come from one of two sources: the tenant was taken from the request instead of the session, or a single query forgot the filter.
+
+---
+
+## The mental model: the boundary lives in the session
+
+Three inputs compete to tell your app "which tenant is this?"
+
+| Source | Trustworthy? | Why |
+| --- | --- | --- |
+| Session / token claim (`orgId`) | Yes, if the session is server-verified | The user proved membership when it was minted |
+| URL path (`/orgs/acme/invoices`) | No, on its own | Any string can be typed; it is a *selector*, not a grant |
+| Header or body field (`x-tenant-id`, `tenantId`) | No | Attacker-controlled unless the edge strips it and re-derives it |
+
+The URL path is fine as a *hint* and terrible as a *grant*. The correct flow is: read `orgId` from the session, then confirm the path segment matches, or look up the membership row. Never the other way around.
+
+```text
+Request  →  session.orgId (trusted)
+         →  membership check for the addressed tenant (if differing)
+         →  scoped query: WHERE org_id = <trusted value>
+```
+
+One consequence: switching tenants is a **server action that re-issues the session or writes a selector**, not a client-side variable. If the active tenant lives in a cookie, that cookie is a selector and must still be validated against membership on every request.
+
+## The three isolation models
+
+| Model | Shape | Isolation | Migration cost | Best for |
+| --- | --- | --- | --- | --- |
+| **Silo** | Database (or schema cluster) per tenant | Strongest: blast radius is one tenant | High; provisioning per signup | Regulated, enterprise, few large tenants |
+| **Pool** | Shared tables, `tenant_id` on every row | Logical, enforced by queries/RLS | Lowest | Most SaaS |
+| **Bridge** | Shared database, schema per tenant | Medium: shared connection, separate namespaces | Medium | Mid-market with per-tenant customization |
+
+The failure modes differ too. In a pool model, one missing `WHERE` is a cross-tenant leak and one noisy tenant degrades everyone. In a silo model, the leaks are rare but the operational cost is real — 5,000 databases means 5,000 migration targets. The bridge model gives you per-tenant schema drift, which is its own slow-moving incident.
+
+Start pooled. Move a large customer to a silo when a contract demands it, not before.
+
+## Enforcing it: one scoped accessor
+
+The practical defense in a pooled model is to make the unscoped query unavailable. Every model access goes through a per-request handle that already knows the tenant.
+
+```ts
+// lib/tenant-db.ts
+import { db } from '@/lib/db'
+import { getActor } from '@/lib/auth'
+
+export function tenantDb(orgId: string) {
+  return {
+    invoice: {
+      findMany: (args: Omit<Parameters<typeof db.invoice.findMany>[0], 'where'> = {}) =>
+        db.invoice.findMany({ ...args, where: { orgId } }),
+      findFirst: (args: Omit<Parameters<typeof db.invoice.findFirst>[0], 'where'>) =>
+        db.invoice.findFirst({ ...args, where: { orgId } }),
+      create: (data: Record<string, unknown>) =>
+        db.invoice.create({ data: { ...data, orgId } }),
+    },
+  }
+}
+
+// app/invoices/page.tsx
+export default async function Invoices() {
+  const actor = await getActor()        // tenant comes from the session
+  if (!actor) redirect('/sign-in')
+
+  const scoped = tenantDb(actor.orgId)  // no way to pass another tenant
+  const invoices = await scoped.invoice.findMany({ orderBy: { createdAt: 'desc' } })
+  return <InvoiceTable rows={invoices} />
+}
+```
+
+The helper's value is that `orgId` cannot be supplied by the caller. If the type system prevents `where: { orgId: 'other' }`, the class of bug disappears rather than being reviewed away.
+
+For a database backstop, Postgres RLS makes the filter non-optional — even for a migration script or an ad-hoc query:
+
+```sql
+alter table invoices enable row level security;
+alter table invoices force row level security;
+
+create policy "tenant isolation"
+  on invoices
+  using (org_id = current_setting('app.org_id', true)::uuid)
+  with check (org_id = current_setting('app.org_id', true)::uuid);
+```
+
+With a pooled connection you must set the value per transaction, never per session, or you will hand the next request on that connection someone else's tenant:
+
+```ts
+// lib/db-rls.ts — per-transaction tenant context
+import { Pool, type PoolClient } from 'pg'
+
+const pool = new Pool({ connectionString: process.env.DATABASE_URL })
+
+export async function withTenant<T>(orgId: string, fn: (c: PoolClient) => Promise<T>) {
+  const client = await pool.connect()
+  try {
+    await client.query('begin')
+    await client.query('select set_config($1, $2, true)', ['app.org_id', orgId])
+    const result = await fn(client)
+    await client.query('commit')
+    return result
+  } catch (err) {
+    await client.query('rollback')
+    throw err
+  } finally {
+    client.release()
+  }
+}
+```
+
+`set_config(..., true)` is the local (transaction-scoped) form. The alternative, `SET app.org_id = ...` outside a transaction, persists on the pooled connection and is a genuine cross-tenant leak under load.
+
+Supabase exposes the same concept through its JWT claims, so RLS can read `auth.jwt()` directly rather than a session variable.
+
+```html
+<!-- Tenant switcher: membership is what the UI renders, not what it grants -->
+<style>
+  body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: #f6f7f9; color: #14161a; }
+  .wrap { max-width: 460px; margin: 48px auto; padding: 0 20px; }
+  .card { background: #fff; border: 1px solid #e3e6eb; border-radius: 12px; overflow: hidden; }
+  .hd { padding: 12px 16px; border-bottom: 1px solid #eceef2; font-size: 11px;
+        text-transform: uppercase; letter-spacing: .07em; color: #868b95; }
+  .item { display: flex; align-items: center; gap: 11px; padding: 13px 16px; border-bottom: 1px solid #f3f4f7; }
+  .item:last-child { border-bottom: 0; }
+  .item.active { background: #f4f7ff; }
+  .av { width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+        font-size: 12px; font-weight: 700; color: #fff; }
+  .a1 { background: #3d5afe; } .a2 { background: #0f9d68; } .a3 { background: #b3560f; }
+  .nm { flex: 1; font-size: 13.5px; font-weight: 600; }
+  .rl { font-size: 11px; color: #868b95; font-weight: 500; }
+  .chk { color: #3d5afe; font-weight: 700; font-size: 13px; }
+  .foot { margin-top: 14px; font-size: 12px; color: #6a6f79; line-height: 1.5; }
+  .foot code { background: #eceef2; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+</style>
+
+<div class="wrap">
+  <div class="card">
+    <div class="hd">Your workspaces</div>
+    <div class="item active">
+      <span class="av a1">AC</span>
+      <span class="nm">Acme Inc <span class="rl">· owner</span></span>
+      <span class="chk">✓</span>
+    </div>
+    <div class="item">
+      <span class="av a2">NR</span>
+      <span class="nm">Northwind <span class="rl">· member</span></span>
+    </div>
+    <div class="item">
+      <span class="av a3">GL</span>
+      <span class="nm">Globex <span class="rl">· viewer</span></span>
+    </div>
+  </div>
+  <p class="foot">This list comes from membership rows. Selecting one asks the server to re-scope the session — the client never asserts a tenant id by itself.</p>
+</div>
+```
+
+## Invites, and the enumeration trap
+
+The riskiest tenant surface is not the dashboard — it is the invite flow, because it frequently accepts an identifier from an unauthenticated or semi-authenticated caller.
+
+Rules that hold up:
+
+- Invites are keyed by a **random, single-use token**, with an expiry and a target email. Do not accept `inviteId` alone.
+- Accepting an invite requires an authenticated session **and** a matching email, or an explicit confirmation step. Otherwise anyone with a leaked link joins the tenant.
+- Responding to `POST /invites` with "user already exists" or "already in this workspace" leaks membership. Return a generic success.
+- Invite acceptance must be **idempotent** — replaying it should not add a second membership or escalate an existing one.
+- Role on invite is chosen by an admin and validated server-side against the inviter's own permissions. Nobody invites an `owner` unless they are one.
+
+## Security notes
+
+- **Tenant from session, always.** If a route reads `tenantId` from the body, header, or query and uses it unscoped, that is a full cross-tenant read primitive.
+- **Validate path selectors against membership.** `/orgs/:slug/...` is fine only after confirming a membership row exists for the actor and that org.
+- **`404` on cross-tenant access.** Confirming existence ("you don't have access to Acme's invoice") leaks org and resource names.
+- **Beware caching layers.** A CDN cache keyed only on URL will serve tenant A's page to tenant B. `Cache-Control: private` or a tenant component in the key.
+- **Beware background jobs.** A worker that iterates all orgs must set tenant context per item; a job that "just queries invoices" is the most common silent leak.
+- **Beware analytics and search.** Full-text indexes, admin dashboards, and CSV exports are read paths outside your route handlers, and they need the same scoping or a hard separation.
+- **Test it adversarially.** Create two orgs in a fixture, authenticate as a user in org A, and assert that every endpoint returns `404` for org B's ids. This is a table-driven test, and it catches real bugs.
+- **Session invalidation on membership change.** Removing a user from an org must invalidate the session's tenant claim, or the cached `orgId` outlives the membership.
+
+## Checklist
+
+- [ ] `orgId` is read from the verified session, never from a request body or header.
+- [ ] Path-based tenant selectors are validated against a membership row.
+- [ ] Every query goes through a tenant-scoped accessor or RLS.
+- [ ] RLS context is set per transaction (`set_config(..., true)`), not per session.
+- [ ] Invites use random single-use tokens with expiry and email binding.
+- [ ] Cross-tenant requests return `404`, not `403`.
+- [ ] Response caches are `private` or tenant-keyed.
+- [ ] There is an automated test asserting isolation for every route.
+- [ ] Membership changes invalidate active sessions.
+
+## Common mistakes
+
+| Mistake | Consequence | Fix |
+| --- | --- | --- |
+| `tenantId` from request body | Cross-tenant read/write | Derive from session |
+| `SET app.org_id` on a pooled connection | Next request inherits the tenant | Transaction-local `set_config` |
+| Filtering after `findUnique` | Row loaded, then leaked via error paths | Scope in `where` |
+| Invite accepted by `id` only | Anyone with a link joins | Random token + email match |
+| `403` on foreign tenant ids | Confirms existence | `404` |
+| CDN caching a tenant page | Cross-tenant cache poisoning | `Cache-Control: private`, `Vary` |
+| Admin tools bypassing scoping | Silent internal leak | Same accessor, or separate audited path |

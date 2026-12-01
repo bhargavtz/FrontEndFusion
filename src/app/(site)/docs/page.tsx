@@ -56,6 +56,7 @@ export default function DocsIndexPage() {
   const htmlDocs = docs.filter((doc) => doc.category === "HTML");
   const cssDocs = docs.filter((doc) => doc.category === "CSS");
   const jsDocs = docs.filter((doc) => doc.category === "JavaScript");
+  const authDocs = docs.filter((doc) => doc.category === "Auth");
   const referenceDocs = docs.filter((doc) => doc.category === "Reference");
 
   return (
@@ -78,9 +79,9 @@ export default function DocsIndexPage() {
         <h1 className="section-title">Guide Library</h1>
         <p className="mt-3 text-lg" style={{ color: "var(--text-muted)" }}>
           {learningDocs.length + referenceDocs.length} in-depth guides plus
-          three complete references: {htmlDocs.length} HTML,{" "}
-          {cssDocs.length} CSS, and {jsDocs.length} JavaScript chapters, with
-          live previews for every example.
+          four complete references: {htmlDocs.length} HTML,{" "}
+          {cssDocs.length} CSS, {jsDocs.length} JavaScript, and{" "}
+          {authDocs.length} Auth guides, with live previews for every example.
         </p>
       </header>
 
@@ -186,6 +187,42 @@ export default function DocsIndexPage() {
         </p>
         <ol className="m-0 grid list-none grid-cols-1 gap-3 p-0 md:grid-cols-2">
           {jsDocs.map((doc, index) => (
+            <li key={doc.slug}>
+              <Link
+                href={`/docs/${doc.slug}`}
+                className="hub-card flex items-center gap-3 no-underline"
+                style={{ color: "var(--text)" }}
+              >
+                <span
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-bold"
+                  style={{
+                    background: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                    color: "var(--secondary)",
+                  }}
+                >
+                  {String(index + 1).padStart(2, "0")}
+                </span>
+                <span className="text-sm font-semibold">{doc.title}</span>
+              </Link>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      <section className="mt-14">
+        <div className="mb-5 flex items-end justify-between gap-4">
+          <h2 className="text-xl font-bold">Auth &amp; Identity</h2>
+          <span className="text-sm" style={{ color: "var(--text-muted)" }}>
+            {authDocs.length} guides
+          </span>
+        </div>
+        <p className="mb-5 max-w-3xl text-sm" style={{ color: "var(--text-muted)" }}>
+          Authentication, authorization, sessions, OAuth/OIDC, providers, and
+          production hardening — with server-side code and security checklists.
+        </p>
+        <ol className="m-0 grid list-none grid-cols-1 gap-3 p-0 md:grid-cols-2">
+          {authDocs.map((doc, index) => (
             <li key={doc.slug}>
               <Link
                 href={`/docs/${doc.slug}`}

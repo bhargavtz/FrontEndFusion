@@ -33,6 +33,12 @@ export default function AIPage() {
         </p>
       </div>
 
+      <p className="next-link">
+        Building on FrontEndFusion?{" "}
+        <Link href="/for-ai">Give your AI assistant the project context</Link> so
+        it follows the design tokens, data contracts, and verification rules.
+      </p>
+
       <section className="domain" aria-labelledby="ai-topics">
         <div className="domain__head">
           <h2 id="ai-topics">Topics</h2>

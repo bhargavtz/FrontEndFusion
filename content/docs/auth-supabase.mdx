@@ -1,0 +1,327 @@
+---
+title: "Authentication with Supabase"
+description: "Wire Supabase Auth into the Next.js App Router with @supabase/ssr, refresh sessions in proxy.ts, and let Row Level Security do the authorization."
+category: "Auth"
+order: 510
+---
+
+# Authentication with Supabase
+
+Supabase Auth is Postgres-shaped: the same `auth.users` table that issues sessions is the one your policies reference through `auth.uid()`. That is the whole idea. You authenticate once, then every query carries the user's JWT and Postgres decides which rows are visible.
+
+This changes where authorization lives. In most stacks you check permissions in application code; here the durable check is a row-level security policy in the database. Application checks are still useful for UX — hide a button, redirect a page — but they are not the security boundary.
+
+## The mental model
+
+`@supabase/ssr` exists to solve one problem: cookie-based sessions across three runtimes.
+
+- **Browser client** (`createBrowserClient`) stores the session in cookies the browser sends automatically.
+- **Server client** (`createServerClient`) reads those cookies per request; `getAll`/`setAll` are the only supported cookie hooks in current versions.
+- **`proxy.ts`** refreshes expired access tokens and writes the rotated cookies back to the response.
+
+The failure mode to internalize: if any request returns before the refresh happens, the browser keeps an expired token and the user is silently signed out mid-session. That is why the Supabase client is created and used with nothing in between.
+
+## Wire it into the App Router
+
+```bash
+npm install @supabase/supabase-js @supabase/ssr
+```
+
+```bash
+# .env.local
+NEXT_PUBLIC_SUPABASE_URL=https://xyzcompany.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJhbGciOi...
+```
+
+```ts
+// lib/supabase/client.ts
+import { createBrowserClient } from "@supabase/ssr";
+
+export function createClient() {
+  return createBrowserClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+  );
+}
+```
+
+```ts
+// lib/supabase/server.ts
+import { createServerClient } from "@supabase/ssr";
+import { cookies } from "next/headers";
+
+export async function createClient() {
+  const cookieStore = await cookies();
+
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() {
+          return cookieStore.getAll();
+        },
+        setAll(cookiesToSet) {
+          try {
+            cookiesToSet.forEach(({ name, value, options }) =>
+              cookieStore.set(name, value, options),
+            );
+          } catch {
+            // called from a Server Component: proxy.ts refreshes the session instead
+          }
+        },
+      },
+    },
+  );
+}
+```
+
+Refresh in `proxy.ts` (Next.js 16's name for middleware). Keep the client creation and `getUser()` adjacent — no branching in between:
+
+```ts
+// proxy.ts
+import { createServerClient } from "@supabase/ssr";
+import { NextResponse, type NextRequest } from "next/server";
+
+export async function proxy(request: NextRequest) {
+  let response = NextResponse.next({ request });
+
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll: () => request.cookies.getAll(),
+        setAll: (cookiesToSet) => {
+          cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value));
+          response = NextResponse.next({ request });
+          cookiesToSet.forEach(({ name, value, options }) =>
+            response.cookies.set(name, value, options),
+          );
+        },
+      },
+    },
+  );
+
+  // must be the first await after client creation — it triggers the token refresh
+  const { data: { user } } = await supabase.auth.getUser();
+
+  if (!user && request.nextUrl.pathname.startsWith("/dashboard")) {
+    const url = request.nextUrl.clone();
+    url.pathname = "/login";
+    return NextResponse.redirect(url);
+  }
+
+  return response;
+}
+
+export const config = {
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg)$).*)"],
+};
+```
+
+Reading the user on the server. Prefer `getUser()` over `getSession()`: `getSession()` decodes the cookie locally and does not prove the token is still valid; `getUser()` asks the Auth server and catches revoked or deleted accounts:
+
+```tsx
+// app/dashboard/page.tsx
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+
+export default async function Dashboard() {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) redirect("/login");
+
+  // RLS applies to this query automatically — no `.eq("user_id", ...)` needed
+  const { data: notes } = await supabase.from("notes").select("id, title");
+
+  return (
+    <ul>
+      {notes?.map((n) => <li key={n.id}>{n.title}</li>)}
+      <li>{user.email}</li>
+    </ul>
+  );
+}
+```
+
+Client sign-in flows. The OAuth call returns a URL you must navigate to, and the code comes back to your callback route:
+
+```tsx
+"use client";
+import { createClient } from "@/lib/supabase/client";
+
+const supabase = createClient();
+
+export async function signInWithPassword(email: string, password: string) {
+  const { error } = await supabase.auth.signInWithPassword({ email, password });
+  if (error) return { ok: false, message: error.message };
+  return { ok: true };
+}
+
+export async function signInWithGithub() {
+  await supabase.auth.signInWithOAuth({
+    provider: "github",
+    options: { redirectTo: `${location.origin}/auth/callback?next=/dashboard` },
+  });
+}
+
+export async function signInWithOtp(email: string) {
+  await supabase.auth.signInWithOtp({
+    email,
+    options: { emailRedirectTo: `${location.origin}/auth/callback` },
+  });
+}
+```
+
+```ts
+// app/auth/callback/route.ts
+import { NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+
+export async function GET(request: Request) {
+  const { searchParams, origin } = new URL(request.url);
+  const code = searchParams.get("code");
+  const next = searchParams.get("next") ?? "/dashboard";
+
+  if (code) {
+    const supabase = await createClient();
+    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    if (!error) {
+      // keep `next` relative so the parameter cannot become an open redirect
+      return NextResponse.redirect(`${origin}${next.startsWith("/") ? next : "/"}`);
+    }
+  }
+
+  return NextResponse.redirect(`${origin}/login?error=auth`);
+}
+```
+
+Then the rules that actually enforce tenancy. The anon key is safe to ship precisely because policies — not the key — decide access:
+
+```sql
+alter table public.notes enable row level security;
+
+create policy "read own notes"
+  on public.notes for select
+  to authenticated
+  using ((select auth.uid()) = user_id);
+
+create policy "insert own notes"
+  on public.notes for insert
+  to authenticated
+  with check ((select auth.uid()) = user_id);
+```
+
+## Session-aware UI
+
+The demo shows the two panels you need: a sign-in card with password, magic-link, and OAuth paths, and the authenticated state that proves the JWT is now driving queries.
+
+```html
+<div class="wrap">
+  <div class="card">
+    <div class="brand"><span class="sq"></span> Supabase Auth</div>
+
+    <div class="tabs">
+      <button class="on" data-t="pw">Password</button>
+      <button data-t="otp">Magic link</button>
+      <button data-t="oauth">OAuth</button>
+    </div>
+
+    <div id="form">
+      <label for="email">Email</label>
+      <input id="email" type="email" value="bhargav@example.com" />
+      <div id="pw-field">
+        <label for="pw">Password</label>
+        <input id="pw" type="password" value="correct-horse-battery" />
+      </div>
+      <button class="primary" id="signin">Sign in</button>
+      <p class="note" id="note">signInWithPassword → session cookie set by @supabase/ssr</p>
+    </div>
+
+    <div id="session" hidden>
+      <div class="ok">Authenticated</div>
+      <p class="uid">auth.uid() = 8f14e45f-ceea-467f-a8b0-1b4c0f2d9e77</p>
+      <div class="row"><span>JWT role</span><b>authenticated</b></div>
+      <div class="row"><span>RLS</span><b>enabled on notes</b></div>
+      <div class="row"><span>Rows visible</span><b>3 of 3</b></div>
+      <button class="primary ghost" id="signout">Sign out</button>
+    </div>
+  </div>
+</div>
+
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0c0f12;
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#e8edf2}
+  .card{width:min(390px,94vw);background:#14181d;border:1px solid #232a32;border-radius:16px;padding:22px;
+    box-shadow:0 30px 70px -40px #000}
+  .brand{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600;margin-bottom:18px}
+  .sq{width:14px;height:14px;border-radius:3px;background:linear-gradient(140deg,#3ecf8e,#1f9d63)}
+  .tabs{display:flex;gap:3px;background:#0c0f12;padding:3px;border-radius:9px;margin-bottom:16px}
+  .tabs button{flex:1;border:0;background:transparent;color:#7d8b99;font-size:12px;font-weight:600;
+    padding:7px;border-radius:7px;cursor:pointer}
+  .tabs button.on{background:#1e252d;color:#e8edf2}
+  label{display:block;font-size:11px;font-weight:600;color:#8d9aa8;margin:12px 0 5px}
+  input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:9px;border:1px solid #263039;
+    background:#0c0f12;color:#e8edf2;font-size:13px;outline:none}
+  input:focus{border-color:#3ecf8e;box-shadow:0 0 0 3px rgba(62,207,142,.14)}
+  .primary{width:100%;margin-top:18px;padding:11px;border:0;border-radius:9px;background:#3ecf8e;
+    color:#06231a;font-size:13px;font-weight:700;cursor:pointer}
+  .primary:hover{background:#35b87e}
+  .primary.ghost{background:transparent;color:#8d9aa8;border:1px solid #263039;margin-top:16px;font-weight:600}
+  .note{font-size:11px;color:#5f6e7c;margin:12px 0 0;line-height:1.5;font-family:ui-monospace,monospace}
+  .ok{display:inline-block;font-size:11px;font-weight:700;color:#3ecf8e;background:#0e2b20;
+    border:1px solid #1c5c42;padding:4px 9px;border-radius:999px;margin-bottom:14px}
+  .uid{font-family:ui-monospace,monospace;font-size:11px;color:#7d8b99;margin:0 0 14px;word-break:break-all}
+  .row{display:flex;justify-content:space-between;font-size:12px;padding:9px 0;border-top:1px solid #1d242b}
+  .row span{color:#8d9aa8}
+  .row b{font-weight:600}
+</style>
+
+<script>
+  const tabs = document.querySelectorAll("[data-t]");
+  const note = document.getElementById("note");
+  const notes = {
+    pw: "signInWithPassword → session cookie set by @supabase/ssr",
+    otp: "signInWithOtp → emailRedirectTo: /auth/callback",
+    oauth: "signInWithOAuth → provider consent, then code exchange",
+  };
+
+  tabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      tabs.forEach((t) => t.classList.remove("on"));
+      tab.classList.add("on");
+      document.getElementById("pw-field").hidden = tab.dataset.t !== "pw";
+      note.textContent = notes[tab.dataset.t];
+    });
+  });
+
+  document.getElementById("signin").addEventListener("click", () => {
+    document.getElementById("form").hidden = true;
+    document.getElementById("session").hidden = false;
+  });
+  document.getElementById("signout").addEventListener("click", () => {
+    document.getElementById("form").hidden = false;
+    document.getElementById("session").hidden = true;
+  });
+</script>
+```
+
+## Security notes and common mistakes
+
+- **`getSession()` is not a server-side check.** It reads the cookie without verifying it against the Auth server. Use `getUser()` for authorization and `getClaims()` only when you want local JWT verification with asymmetric signing keys.
+- **Never ship the `service_role` key to the browser.** It bypasses RLS entirely. Server-only, and ideally not used for user-scoped queries at all — use the user's client so policies apply.
+- **RLS off is the default failure.** A new table is fully readable by anyone holding the anon key until you run `enable row level security`. Add it to your migration templates, not as an afterthought.
+- **Policies need `with check`, not just `using`.** `using` filters reads; `with check` stops a user from inserting rows owned by someone else.
+- **`security definer` functions can leak.** They run with the owner's privileges; always set `search_path` and re-check `auth.uid()` inside them.
+- **Refresh must happen before any early return in `proxy.ts`.** Calling `getUser()` after a redirect branch, or skipping the proxy on some paths, strands users with expired tokens.
+- **Enable email confirmation and add rate limits** on password and OTP endpoints, or you get enumeration and mail-bomb abuse. Keep the login error generic ("invalid credentials") rather than distinguishing unknown email from wrong password.
+- **Storage policies are separate from table policies.** Buckets are not covered by `notes` policies; write object policies too.
+
+### Checklist
+
+- RLS enabled and tested with the anon key from a client that is *not* the owner.
+- `proxy.ts` matcher covers pages and API routes, and calls `getUser()` first.
+- `getUser()` used everywhere authorization decides access.
+- OAuth callback `next` parameter restricted to relative paths.
+- Email confirmation on; password reset flow tested end to end.
+- Service role key absent from `NEXT_PUBLIC_*` variables and from client bundles.

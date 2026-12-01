@@ -1,0 +1,249 @@
+---
+title: "OAuth, OIDC, and PKCE"
+description: "OAuth delegates access; OIDC layers identity on top; PKCE makes the code exchange safe for clients that cannot keep a secret."
+category: "Auth"
+order: 503
+---
+
+# OAuth, OIDC, and PKCE
+
+"Sign in with Google" is not one protocol. It is two nested ones, plus a proof-of-possession step that most tutorials skip.
+
+- **OAuth 2.0** answers *may this app act on my behalf?* It issues an **access token** for an API.
+- **OpenID Connect (OIDC)** sits on top and answers *who just signed in?* It adds an **ID token** — a JWT about the user.
+- **PKCE** (Proof Key for Code Exchange) makes the authorization-code handoff safe even when the client cannot keep a secret.
+
+Confusing the first two is the classic error: an access token is for calling an API, not for identifying a person. Treating it as identity is how apps end up trusting a token minted for a different audience.
+
+---
+
+## The mental model: a valet key, not a copy of your keys
+
+You hand the valet a key that starts the car and opens the trunk — nothing else. OAuth is that key. Four roles do the handoff:
+
+| Role | In practice |
+| --- | --- |
+| Resource owner | The user, who consents |
+| Client | Your app, asking for a scoped key |
+| Authorization server | Google / Okta / Auth0 / your IdP — mints tokens after consent |
+| Resource server | The API that accepts the access token |
+
+The whole protocol exists so the user's password never touches your app, and so the key you receive is *narrow*: specific scopes, specific audience, short lifetime.
+
+OIDC adds a fifth artifact to the same dance: alongside the access token, the authorization server returns an **ID token** whose `aud` is *your client id* and whose `sub` is the stable user identifier. That `sub` — not the email — is what you store.
+
+## The flow, with PKCE folded in
+
+PKCE replaces the old implicit flow, which shipped tokens in the URL fragment. It works by having the client prove it started the request.
+
+```text
+1. Client generates code_verifier (43-128 random chars)
+2. code_challenge = BASE64URL(SHA256(code_verifier))
+3. Browser → /authorize?response_type=code&client_id=…&redirect_uri=…
+                     &scope=openid%20email&state=…&nonce=…&code_challenge=…&code_challenge_method=S256
+4. User consents → IdP redirects to redirect_uri?code=…&state=…
+5. Server → /token  code + code_verifier + client credentials
+6. IdP checks SHA256(verifier) == stored challenge → returns tokens
+```
+
+Step 6 is the whole point. An attacker who intercepts the `code` (via a leaked Referer, a malicious app registered on the same custom scheme, or a compromised browser extension) still cannot redeem it without the verifier, which never left the client's memory.
+
+Two rules make it real:
+
+- **`code_challenge_method=S256`**, never `plain`. `plain` is only acceptable where S256 is unsupported, which is essentially nowhere.
+- **The verifier must live in the same client** — a cookie or server-side session, not `localStorage`.
+
+Even confidential clients should use PKCE. It is now recommended for all clients, not just mobile and SPAs.
+
+## Verifying what comes back
+
+The token response is untrusted input. Validate before you believe any of it.
+
+```ts
+// app/api/auth/callback/route.ts — hand-rolled OIDC code exchange
+import { NextResponse } from 'next/server'
+import { cookies } from 'next/headers'
+import { createRemoteJWKSet, jwtVerify } from 'jose'
+
+const issuer = process.env.OIDC_ISSUER!
+const jwks = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks.json`))
+
+export async function GET(req: Request) {
+  const url = new URL(req.url)
+  const code = url.searchParams.get('code')
+  const state = url.searchParams.get('state')
+  const jar = await cookies()
+
+  // 1. state must match what we stored — this is the CSRF defense
+  if (!code || !state || state !== jar.get('oidc_state')?.value) {
+    return NextResponse.json({ error: 'invalid_request' }, { status: 400 })
+  }
+
+  // 2. exchange server-side, with the verifier
+  const res = await fetch(`${issuer}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: `${process.env.APP_URL}/api/auth/callback`,
+      client_id: process.env.OIDC_CLIENT_ID!,
+      code_verifier: jar.get('oidc_verifier')!.value,
+    }),
+  })
+  if (!res.ok) return NextResponse.json({ error: 'exchange_failed' }, { status: 502 })
+  const { id_token } = await res.json()
+
+  // 3. verify signature, issuer, audience, and the nonce we sent
+  const { payload } = await jwtVerify(id_token, jwks, {
+    issuer,
+    audience: process.env.OIDC_CLIENT_ID!,
+  })
+  const nonce = jar.get('oidc_nonce')?.value
+  if (!nonce || payload.nonce !== nonce) {
+    return NextResponse.json({ error: 'nonce_mismatch' }, { status: 400 })
+  }
+
+  // payload.sub is the stable identifier — store this, not the email
+  return NextResponse.redirect(new URL('/dashboard', process.env.APP_URL!))
+}
+```
+
+Four checks in there that each block a real attack: `state` blocks login CSRF, `nonce` blocks token replay, `aud` blocks a token minted for a different app, `iss` blocks a token from a lookalike issuer.
+
+In practice you let a library do this. The three common choices in Next.js:
+
+```ts
+// Auth.js v5 with a generic OIDC provider
+import NextAuth from 'next-auth'
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  providers: [
+    {
+      id: 'work',
+      name: 'Acme SSO',
+      type: 'oidc',
+      issuer: process.env.OIDC_ISSUER,
+      clientId: process.env.OIDC_CLIENT_ID,
+      clientSecret: process.env.OIDC_CLIENT_SECRET,
+      authorization: { params: { scope: 'openid email profile' } },
+    },
+  ],
+})
+// app/api/auth/[...nextauth]/route.ts → export const { GET, POST } = handlers
+```
+
+```ts
+// Auth0 Next.js SDK v4 — reads AUTH0_* env vars, mounts /auth/* routes
+import { Auth0Client } from '@auth0/nextjs-auth0/server'
+
+export const auth0 = new Auth0Client()
+
+// app/proxy.ts (Next.js 16)
+export async function proxy(request: Request) {
+  return auth0.middleware(request)
+}
+
+// app/profile/page.tsx
+const session = await auth0.getSession()
+```
+
+```ts
+// Clerk — hosted OAuth + session handling, nothing to wire by hand
+import { clerkMiddleware, createRouteMatcher } from '@clerk/nextjs/server'
+
+const isProtected = createRouteMatcher(['/dashboard(.*)'])
+
+export default clerkMiddleware(async (auth, req) => {
+  if (isProtected(req)) await auth.protect()
+})
+```
+
+All three land in the same place: a server-verified user id, and a session cookie you control.
+
+```html
+<!-- The redirect dance, as users experience it -->
+<style>
+  body { margin: 0; background: #0b0c10; color: #e6e8ee; font-family: ui-sans-serif, system-ui, sans-serif; }
+  .wrap { max-width: 620px; margin: 44px auto; padding: 0 20px; }
+  h2 { font-size: 17px; margin: 0 0 6px; }
+  .sub { color: #8b93a7; font-size: 13px; margin: 0 0 22px; }
+  .step { display: grid; grid-template-columns: 28px 1fr auto; gap: 12px; align-items: start;
+          padding: 13px 0; border-bottom: 1px solid #1b1f2a; }
+  .step:last-child { border-bottom: 0; }
+  .n { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+       font-size: 11px; font-weight: 700; background: #1a1f2b; color: #9aa3b8; }
+  .n.ok { background: #12301f; color: #5fe39b; }
+  .t { font-size: 13.5px; }
+  .d { font-size: 12px; color: #7d859a; margin-top: 2px; font-family: ui-monospace, monospace; }
+  .chip { font-size: 10.5px; padding: 3px 7px; border-radius: 999px; background: #1a1f2b; color: #9aa3b8; text-transform: uppercase; letter-spacing: .05em; }
+  .chip.ok { background: #12301f; color: #5fe39b; }
+  .bar { height: 4px; border-radius: 99px; background: #1a1f2b; overflow: hidden; margin-top: 18px; }
+  .bar > i { display: block; height: 100%; width: 66%; background: linear-gradient(90deg, #3d5afe, #5fe39b); }
+</style>
+
+<div class="wrap">
+  <h2>Signing in with Acme SSO</h2>
+  <p class="sub">Nothing secret is ever in the URL. The code is useless without the verifier.</p>
+
+  <div class="step">
+    <span class="n ok">1</span>
+    <div><div class="t">App creates verifier + challenge</div><div class="d">challenge = SHA256(verifier)</div></div>
+    <span class="chip">client</span>
+  </div>
+  <div class="step">
+    <span class="n ok">2</span>
+    <div><div class="t">Redirect to IdP with challenge + state</div><div class="d">/authorize?code_challenge=…&amp;state=…</div></div>
+    <span class="chip">302</span>
+  </div>
+  <div class="step">
+    <span class="n ok">3</span>
+    <div><div class="t">User consents, IdP returns code</div><div class="d">/callback?code=abc123&amp;state=xyz</div></div>
+    <span class="chip">302</span>
+  </div>
+  <div class="step">
+    <span class="n ok">4</span>
+    <div><div class="t">Server exchanges code + verifier</div><div class="d">POST /token</div></div>
+    <span class="chip ok">verified</span>
+  </div>
+  <div class="step">
+    <span class="n">5</span>
+    <div><div class="t">App validates ID token and starts its own session</div><div class="d">iss · aud · exp · nonce</div></div>
+    <span class="chip">next</span>
+  </div>
+
+  <div class="bar"><i></i></div>
+</div>
+```
+
+## Security notes
+
+- **Exact redirect URI matching.** Register full paths and compare strings, not prefixes. Wildcards and open redirectors on your domain let attackers receive your codes.
+- **`state` is mandatory.** It binds the callback to the browser that started the flow. Without it, an attacker can complete a login in your session (login CSRF) and then read the victim's later activity.
+- **`nonce` for OIDC.** `state` protects the transaction; `nonce` protects against ID-token replay. Send one, verify it.
+- **No token in the URL** outside the code. Implicit flow (`response_type=token`) is deprecated — the fragment leaks through history, screenshots, and extensions.
+- **Server-side exchange only for confidential clients.** A `client_secret` bundled into a browser build is public knowledge. If the client is public, PKCE *is* the protection; there is no secret.
+- **Never accept an access token as identity.** Check `aud` before trusting a JWT, and use `sub` — not email — as the account key. Emails change and are reassigned; `sub` is stable and issuer-scoped.
+- **Account linking needs care.** Linking on unverified email is account takeover. Require the provider to assert `email_verified`, and prompt the existing user before attaching a new identity.
+- **Scope minimalism.** Request `openid email profile` and add scopes only when a feature needs them. Every extra scope is consent friction and blast radius.
+
+## Checklist
+
+- [ ] `response_type=code` with PKCE `S256` on every client.
+- [ ] `state` stored server-side or in an `HttpOnly` cookie and compared on callback.
+- [ ] `nonce` sent and verified for OIDC.
+- [ ] Redirect URIs registered as exact strings; no wildcards.
+- [ ] ID token verified for `iss`, `aud`, `exp`, and signature via JWKS.
+- [ ] Users keyed by `(issuer, sub)`, not email.
+- [ ] Access tokens used only against the intended resource server.
+
+## Common mistakes
+
+| Mistake | Consequence | Fix |
+| --- | --- | --- |
+| Implicit flow / token in fragment | Token leakage via history and extensions | Authorization code + PKCE |
+| `code_challenge_method=plain` | Intercepted code is redeemable | Force `S256` |
+| Skipping `state` | Login CSRF | Generate, store, compare |
+| Trusting `email` from the IdP | Takeover on unverified or reassigned address | Require `email_verified`, key on `sub` |
+| Client secret in a SPA | Secret is public | PKCE, no secret, or a BFF |
+| Using the access token as a login credential | Cross-audience confusion | Verify ID token for identity |

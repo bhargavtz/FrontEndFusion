@@ -6,6 +6,9 @@ import { frameworks } from "./frameworks";
 import { uiLibraries } from "./ui-libraries";
 import { tooling } from "./tooling";
 import { architecture } from "./architecture";
+import { authCore } from "./auth-core";
+import { authManaged } from "./auth-managed";
+import { authOpenSource } from "./auth-open-source";
 import { aiDevelopment } from "./ai-development";
 import { deepDives } from "./deep-dives";
 import type { DomainId } from "../curriculum";
@@ -22,6 +25,9 @@ export const technologies: Technology[] = [
   ...uiLibraries,
   ...tooling,
   ...architecture,
+  ...authCore,
+  ...authManaged,
+  ...authOpenSource,
   ...aiDevelopment,
   ...deepDives,
 ];

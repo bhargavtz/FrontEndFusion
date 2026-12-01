@@ -482,7 +482,7 @@ export function Todos() {
   {
     slug: "auth-ui",
     name: "Authentication UI Flows",
-    domain: "architecture",
+    domain: "auth",
     level: "Intermediate",
     summary: "Sign-in, sign-up, password reset, OAuth buttons, protected routes, and session-aware UI.",
     what:
@@ -599,7 +599,7 @@ export function Todos() {
       { label: "web.dev — Sign-in form best practices", href: "https://web.dev/articles/sign-in-form-best-practices" },
       { label: "OWASP Authentication Cheat Sheet", href: "https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html" },
     ],
-    related: ["forms-validation", "frontend-security"],
+    related: ["auth-fundamentals", "better-auth", "clerk", "auth0", "authjs", "custom-auth", "frontend-security"],
     projects: ["auth-interface"],
   },
   {

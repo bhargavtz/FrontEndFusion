@@ -1,0 +1,268 @@
+---
+title: "Authentication with Auth0"
+description: "Add hosted OAuth/OIDC login to the Next.js App Router with @auth0/nextjs-auth0 v4, and keep API authorization separate from UI gating."
+category: "Auth"
+order: 508
+---
+
+# Authentication with Auth0
+
+Auth0 is a full OpenID Connect provider: your app never touches passwords, MFA, or social account linking. It redirects to a hosted login page on your tenant, receives an authorization code, and exchanges it for tokens. What lands in your app is an encrypted session cookie plus ID and access tokens.
+
+The distinction that trips people up: **the ID token proves who the user is; the access token proves what your API may do.** Rendering `session.user.name` is identity. Calling your own API requires an access token that your API verifies independently.
+
+## The mental model
+
+`@auth0/nextjs-auth0` v4 is middleware-first. You do not write four route files by hand — `auth0.middleware()` mounts the whole flow:
+
+- `/auth/login` starts the authorization code + PKCE redirect.
+- `/auth/callback` validates state, exchanges the code, and sets the encrypted session cookie.
+- `/auth/logout` clears the session and redirects to the tenant's logout endpoint.
+- `/auth/profile` and `/auth/access-token` expose read-only helpers for the browser.
+
+Every one of those paths must reach the middleware, so the matcher has to include them. If login 404s, the matcher is wrong nine times out of ten.
+
+## Wire it into the App Router
+
+```bash
+npm install @auth0/nextjs-auth0
+```
+
+```bash
+# .env.local
+AUTH0_DOMAIN=acme.us.auth0.com
+AUTH0_CLIENT_ID=
+AUTH0_CLIENT_SECRET=
+AUTH0_SECRET=            # openssl rand -hex 32 — encrypts the session cookie
+APP_BASE_URL=http://localhost:3000
+AUTH0_AUDIENCE=https://api.acme.com   # only if you call a custom API
+```
+
+Create the client once. Requesting `audience` is what makes the access token a JWT for your API instead of an opaque token for the `/userinfo` endpoint:
+
+```ts
+// lib/auth0.ts
+import { Auth0Client } from "@auth0/nextjs-auth0/server";
+
+export const auth0 = new Auth0Client({
+  authorizationParameters: {
+    scope: "openid profile email offline_access",
+    audience: process.env.AUTH0_AUDIENCE,
+  },
+});
+```
+
+Mount the middleware. Next.js 16 expects `proxy.ts` at the project root:
+
+```ts
+// proxy.ts
+import type { NextRequest } from "next/server";
+import { auth0 } from "@/lib/auth0";
+
+export async function proxy(request: NextRequest) {
+  return await auth0.middleware(request);
+}
+
+export const config = {
+  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+};
+```
+
+Server components read the session directly. `getSession()` decrypts the cookie and returns `undefined` when there is no valid session:
+
+```tsx
+// app/dashboard/page.tsx
+import { redirect } from "next/navigation";
+import { auth0 } from "@/lib/auth0";
+
+export default async function Dashboard() {
+  const session = await auth0.getSession();
+  if (!session) redirect("/auth/login?returnTo=/dashboard");
+
+  return (
+    <div>
+      <p>Signed in as {session.user.email}</p>
+      <a href="/auth/logout">Log out</a>
+    </div>
+  );
+}
+```
+
+For client-side chrome, wrap the tree in `UserProvider` and use the `useUser` hook. This is for rendering only — it is hydrated from the server session but still not an authorization control:
+
+```tsx
+// app/layout.tsx
+import { UserProvider } from "@auth0/nextjs-auth0/client";
+import type { ReactNode } from "react";
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <UserProvider>
+      <html lang="en">
+        <body>{children}</body>
+      </html>
+    </UserProvider>
+  );
+}
+```
+
+```tsx
+"use client";
+import { useUser } from "@auth0/nextjs-auth0/client";
+
+export function Nav() {
+  const { user, isLoading } = useUser();
+  if (isLoading) return <span>…</span>;
+  if (!user) return <a href="/auth/login">Log in</a>;
+  return (
+    <span>
+      {user.name} · <a href="/auth/logout">Log out</a>
+    </span>
+  );
+}
+```
+
+On the API side, forward the access token and let the API verify it. Auth0's own JWT validation with JWKS is the authoritative check — never trust a decoded-but-unverified token:
+
+```ts
+// app/api/orders/route.ts
+import { NextResponse } from "next/server";
+import { auth0 } from "@/lib/auth0";
+
+export async function GET() {
+  const { token, expiresAt } = await auth0.getAccessToken();
+  if (!token) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  const res = await fetch(`${process.env.API_URL}/orders`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+
+  return NextResponse.json({ orders: await res.json(), expiresAt });
+}
+```
+
+## Session-aware UI
+
+The demo shows the handoff that defines the flow: the app renders a login screen, then the browser leaves for the tenant domain. The status strip tracks the three real states — anonymous, redirecting, authenticated.
+
+```html
+<div class="wrap">
+  <nav class="bar">
+    <span class="logo">Acme</span>
+    <span class="state" id="state">anonymous</span>
+    <button class="link" id="logout" hidden>Log out</button>
+  </nav>
+
+  <main class="card" id="login">
+    <h1>Welcome back</h1>
+    <p class="sub">Log in to continue to Acme.</p>
+
+    <label for="em">Email address</label>
+    <input id="em" type="email" value="bhargav@example.com" />
+    <button class="primary" id="go">Continue</button>
+
+    <div class="or"><span>or</span></div>
+    <button class="alt">Continue with Google</button>
+    <button class="alt">Continue with GitHub</button>
+
+    <p class="tenant">Redirects to <b>acme.us.auth0.com</b> · state + PKCE</p>
+  </main>
+
+  <main class="card" id="account" hidden>
+    <span class="badge">authenticated</span>
+    <h1>Bhargav Thummar</h1>
+    <p class="sub">bhargav@example.com</p>
+    <dl>
+      <div><dt>Session</dt><dd>encrypted cookie</dd></div>
+      <div><dt>ID token</dt><dd>identity</dd></div>
+      <div><dt>Access token</dt><dd>audience-bound JWT</dd></div>
+    </dl>
+    <a class="primary" href="/dashboard">Open dashboard</a>
+  </main>
+</div>
+
+<style>
+  body{margin:0;min-height:100vh;background:#0b1020;color:#e6e9f2;
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+  .wrap{max-width:860px;margin:0 auto;padding:28px 16px}
+  .bar{display:flex;align-items:center;gap:12px;padding-bottom:22px;font-size:13px}
+  .logo{font-weight:800;letter-spacing:-.02em;font-size:16px}
+  .state{margin-left:auto;font-family:ui-monospace,monospace;font-size:11px;padding:4px 10px;border-radius:999px;
+    background:#161d33;color:#8ea2d0;border:1px solid #222c48}
+  .state.live{background:#0d2a22;color:#55e0b0;border-color:#17513f}
+  .link{background:none;border:1px solid #2a3552;color:#c3cce4;border-radius:8px;padding:5px 10px;
+    font-size:12px;cursor:pointer}
+  .card{background:#111830;border:1px solid #222c48;border-radius:18px;padding:30px;max-width:420px;
+    margin:24px auto;box-shadow:0 30px 70px -40px #000}
+  h1{font-size:22px;margin:0 0 6px;letter-spacing:-.02em}
+  .sub{font-size:13px;color:#8b97b8;margin:0 0 20px}
+  label{display:block;font-size:12px;font-weight:600;color:#aab6d4;margin:0 0 6px}
+  input{width:100%;box-sizing:border-box;padding:11px 13px;border-radius:10px;border:1px solid #2a3552;
+    background:#0b1020;color:#e6e9f2;font-size:13px;outline:none}
+  input:focus{border-color:#6f8dff;box-shadow:0 0 0 3px rgba(111,141,255,.18)}
+  .primary{display:block;width:100%;box-sizing:border-box;text-align:center;margin-top:14px;padding:11px;
+    border:0;border-radius:10px;background:#6f8dff;color:#08122c;font-size:13px;font-weight:700;
+    cursor:pointer;text-decoration:none}
+  .or{display:flex;align-items:center;gap:10px;margin:16px 0;color:#5d6b90;font-size:11px}
+  .or::before,.or::after{content:"";flex:1;height:1px;background:#222c48}
+  .alt{display:block;width:100%;margin-bottom:8px;padding:10px;border-radius:10px;border:1px solid #2a3552;
+    background:transparent;color:#c3cce4;font-size:13px;font-weight:600;cursor:pointer}
+  .alt:hover{background:#161d33}
+  .tenant{margin:16px 0 0;font-size:11px;color:#6b799c;text-align:center}
+  .badge{display:inline-block;font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
+    color:#55e0b0;background:#0d2a22;border:1px solid #17513f;padding:4px 9px;border-radius:999px;
+    margin-bottom:16px}
+  dl{margin:0 0 4px;display:grid;gap:10px}
+  dl div{display:flex;justify-content:space-between;font-size:12px;padding-bottom:9px;
+    border-bottom:1px solid #1a2440}
+  dt{color:#8b97b8}
+  dd{margin:0;color:#d4dcf2}
+</style>
+
+<script>
+  const state = document.getElementById("state");
+  const login = document.getElementById("login");
+  const account = document.getElementById("account");
+  const logout = document.getElementById("logout");
+
+  document.getElementById("go").addEventListener("click", () => {
+    state.textContent = "redirecting…";
+    state.classList.remove("live");
+    setTimeout(() => {
+      login.hidden = true;
+      account.hidden = false;
+      logout.hidden = false;
+      state.textContent = "authenticated";
+      state.classList.add("live");
+    }, 700);
+  });
+
+  logout.addEventListener("click", () => {
+    account.hidden = true;
+    login.hidden = false;
+    logout.hidden = true;
+    state.textContent = "anonymous";
+    state.classList.remove("live");
+  });
+</script>
+```
+
+## Security notes and common mistakes
+
+- **`AUTH0_SECRET` must be 32 bytes of hex and stable across instances.** Rotating it without a grace period logs everyone out; sharing it in a repo lets anyone forge an encrypted session.
+- **Register exact callback and logout URLs per environment** (`http://localhost:3000/auth/callback`, `https://app.acme.com/auth/callback`). Auth0 rejects unknown URLs, so localhost-in-production mistakes fail loudly — keep it that way rather than wildcarding.
+- **Validate `returnTo` against an allowlist.** Reflecting it back unchecked turns your own login into an open redirect for phishing.
+- **`auth0.middleware` needs a broad matcher.** Excluding `/auth/*` breaks the flow; excluding API routes leaves handlers unauthenticated if you rely on middleware alone.
+- **Do not parse the ID token yourself** for authorization. Use `auth0.getSession()` on the server and let the library validate signature, issuer, audience, and expiry.
+- **Access tokens are for APIs, not for the browser.** Keep them server-side; `getAccessToken()` in a route handler or server action avoids leaking them into page HTML.
+- **Handle account linking deliberately.** If two social connections resolve to the same email, verify the email is confirmed before linking, or you create an account-takeover path.
+- **Rotate refresh tokens.** With `offline_access`, set rotation in the tenant and treat a refresh-token reuse error as a revocation event.
+
+### Checklist
+
+- `proxy.ts` matcher covers `/auth/:path*` and every private route.
+- Callback, logout, and web-origin URLs configured for dev, preview, and production tenants.
+- APIs verify the access token's signature and `aud`/`iss` — not just that a token exists.
+- Session absence redirects to `/auth/login?returnTo=…` with a validated relative path.
+- Sign-out checked in a second tab; the encrypted cookie must be gone, not merely hidden in UI.

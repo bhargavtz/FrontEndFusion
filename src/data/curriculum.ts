@@ -17,6 +17,7 @@ export type DomainId =
   | "ui-libraries"
   | "tooling"
   | "architecture"
+  | "auth"
   | "ai-development"
   | "projects";
 
@@ -104,8 +105,17 @@ export const domains: Domain[] = [
     href: "/learn#architecture",
   },
   {
-    id: "ai-development",
+    id: "auth",
     letter: "I",
+    title: "Auth & Identity",
+    tagline: "Authentication, authorization, sessions, SSO",
+    description:
+      "Who the user is and what they may do: sessions and cookies, OAuth/OIDC, Better Auth, Clerk, Auth0, Auth.js, Supabase, Firebase, WorkOS, and custom auth built from first principles.",
+    href: "/learn#auth",
+  },
+  {
+    id: "ai-development",
+    letter: "J",
     title: "AI-Powered Development",
     tagline: "Claude Code, Cursor, Copilot, MCP",
     description:
@@ -114,7 +124,7 @@ export const domains: Domain[] = [
   },
   {
     id: "projects",
-    letter: "J",
+    letter: "K",
     title: "Projects",
     tagline: "Beginner to advanced builds",
     description:

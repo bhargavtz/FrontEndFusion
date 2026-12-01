@@ -1,0 +1,397 @@
+---
+title: "Build Custom Authentication"
+description: "A production-grade email and password auth system: schema, Argon2id, sessions, cookies, CSRF, throttling, verification, reset, and tests."
+category: "Auth"
+order: 513
+---
+
+# Build Custom Authentication
+
+Rolling your own auth is mostly an exercise in separating four things that beginners collapse into one: identity, proof, continuity, and one-time actions. Identity is the user row. Proof is a password hash. Continuity is a session that can be revoked. One-time actions are verification and reset tokens that expire and burn after use.
+
+Keep those four in separate tables with separate lifetimes and the system becomes auditable. Collapse them — a password hash on the session, a reset flag on the user, a token that never expires — and every future feature becomes a security bug. This guide builds the minimal correct version on Postgres, Node, and the Next.js App Router.
+
+## Schema and password storage
+
+Passwords are stored as Argon2id hashes, never encrypted and never reversible. Argon2id is memory-hard, which makes GPU cracking expensive; bcrypt is an acceptable fallback if your platform cannot run Argon2. Use OWASP's starting parameters — 19 MiB of memory, two iterations, one lane — then measure on your hardware and raise memory until a login takes roughly 100–250 ms.
+
+Session tokens and reset tokens are different. They are high-entropy random values, so a fast hash such as SHA-256 is enough. Storing only the hash means a database dump does not hand an attacker live sessions. Email comparisons should be case-insensitive, which is what `citext` gives you without lowering values in application code.
+
+```sql
+create extension if not exists citext;
+
+create table users (
+  id uuid primary key default gen_random_uuid(),
+  email citext not null unique,
+  password_hash text not null,
+  email_verified_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table sessions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users(id) on delete cascade,
+  token_hash text not null unique,
+  expires_at timestamptz not null,
+  last_seen_at timestamptz not null default now(),
+  ip inet,
+  user_agent text,
+  created_at timestamptz not null default now()
+);
+create index sessions_user_id_idx on sessions (user_id);
+create index sessions_expiry_idx on sessions (expires_at);
+
+create table action_tokens (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users(id) on delete cascade,
+  token_hash text not null unique,
+  purpose text not null check (purpose in ('verify_email', 'reset_password', 'change_email')),
+  expires_at timestamptz not null,
+  used_at timestamptz,
+  created_at timestamptz not null default now()
+);
+```
+
+```ts
+// lib/password.ts
+import argon2 from "argon2";
+
+const OPTIONS = {
+  type: argon2.argon2id,
+  memoryCost: 19456, // KiB, about 19 MiB
+  timeCost: 2,
+  parallelism: 1,
+} as const;
+
+export function hashPassword(password: string) {
+  return argon2.hash(password, OPTIONS);
+}
+
+export async function verifyPassword(hash: string, password: string) {
+  try {
+    return await argon2.verify(hash, password);
+  } catch {
+    return false; // malformed hash in the row should not crash the request
+  }
+}
+
+// Call after a successful login to upgrade old hashes without forcing a reset.
+export function needsRehash(hash: string) {
+  return argon2.needsRehash(hash, OPTIONS);
+}
+```
+
+Password policy should favour length over composition rules. Require at least 12 characters, allow up to 128 so a request cannot burn arbitrary CPU, do not silently truncate, and reject passwords found in a breach corpus using the Have I Been Pwned k-anonymity range API. Never email a password, never log it, and do not force periodic rotation — rotation pushes users toward predictable patterns.
+
+## Sessions, cookies, and CSRF
+
+A session is a row plus a cookie. The cookie carries a random token; the row stores only its hash. Issue a new token at login, at password change, and whenever privileges change. Because the server generates the token, session fixation is structurally impossible: an attacker cannot choose the value that ends up in the victim's cookie.
+
+Use `HttpOnly` so scripts cannot read the token, `Secure` so it never travels over plaintext, `SameSite=Lax` so cross-site form posts do not carry it, and `Path=/` so the whole app sees it. Add an absolute expiry in the database and a shorter idle window. Logout must delete the row, not just clear the cookie — otherwise a stolen cookie survives logout.
+
+```ts
+// lib/session.ts
+import { cookies } from "next/headers";
+import { createHash, randomBytes } from "node:crypto";
+import { db } from "./db";
+
+const COOKIE = "session";
+const ABSOLUTE_MS = 1000 * 60 * 60 * 24 * 30;
+const IDLE_DAYS = 7;
+
+export function hashToken(token: string) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export async function createSession(
+  userId: string,
+  meta: { ip?: string; userAgent?: string },
+) {
+  const token = randomBytes(32).toString("base64url");
+  const expiresAt = new Date(Date.now() + ABSOLUTE_MS);
+
+  await db.query(
+    `insert into sessions (user_id, token_hash, expires_at, ip, user_agent)
+     values ($1, $2, $3, $4, $5)`,
+    [userId, hashToken(token), expiresAt, meta.ip ?? null, meta.userAgent ?? null],
+  );
+
+  (await cookies()).set(COOKIE, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax",
+    path: "/",
+    expires: expiresAt,
+  });
+
+  return token;
+}
+
+export async function readSession() {
+  const token = (await cookies()).get(COOKIE)?.value;
+  if (!token) return null;
+
+  const { rows } = await db.query(
+    `select s.id, s.user_id, u.email
+       from sessions s
+       join users u on u.id = s.user_id
+      where s.token_hash = $1
+        and s.expires_at > now()
+        and s.last_seen_at > now() - ($2::int * interval '1 day')`,
+    [hashToken(token), IDLE_DAYS],
+  );
+
+  const session = rows[0];
+  if (!session) return null;
+
+  await db.query("update sessions set last_seen_at = now() where id = $1", [session.id]);
+  return session;
+}
+
+export async function destroySession() {
+  const token = (await cookies()).get(COOKIE)?.value;
+  if (token) {
+    await db.query("delete from sessions where token_hash = $1", [hashToken(token)]);
+  }
+  (await cookies()).delete(COOKIE);
+}
+```
+
+CSRF needs two layers because `SameSite` is a browser default, not a guarantee. For same-origin form posts and fetches, compare the `Origin` header against your canonical origin and reject when it is missing or different. For endpoints that must accept cross-site requests — embedded widgets, partner callbacks — use a double-submit token: a random value in a cookie plus the same value in a header or hidden field, compared on the server.
+
+```ts
+// lib/csrf.ts
+const ALLOWED = new Set([process.env.APP_ORIGIN!]);
+
+export function isSameOrigin(request: Request) {
+  const source = request.headers.get("origin") ?? request.headers.get("referer");
+  if (!source) return false;
+
+  try {
+    return ALLOWED.has(new URL(source).origin);
+  } catch {
+    return false;
+  }
+}
+
+// Use in every POST/PUT/PATCH/DELETE handler before parsing the body.
+export function rejectCrossOrigin(request: Request) {
+  return isSameOrigin(request) ? null : new Response("Bad origin", { status: 403 });
+}
+```
+
+## Throttling, enumeration, verification, and reset
+
+Login has two separate limits: per IP to stop spraying, and per account to stop targeted guessing. Five failures per account per fifteen minutes, with a progressive delay, is a reasonable start; the exact numbers matter less than having both keys and alerting on the pattern. Hash the email in the rate-limit key so your Redis keys do not become a list of customer addresses.
+
+Account enumeration is a timing problem as much as a wording problem. When the email does not exist, still run Argon2 against a fixed dummy hash, then return the same status, the same body, and the same latency as a wrong password. Registration and reset should always answer "if that address exists, we sent a message" regardless of the truth.
+
+```ts
+// app/api/login/route.ts
+import { NextResponse } from "next/server";
+import { db } from "@/lib/db";
+import { rejectCrossOrigin } from "@/lib/csrf";
+import { allow } from "@/lib/rate-limit";
+import { hashPassword, needsRehash, verifyPassword } from "@/lib/password";
+import { createSession, hashToken } from "@/lib/session";
+
+// Generate once with the same Argon2 options, then store in the environment.
+const DUMMY_HASH = process.env.DUMMY_ARGON2_HASH!;
+
+export async function POST(request: Request) {
+  const blocked = rejectCrossOrigin(request);
+  if (blocked) return blocked;
+
+  const { email, password } = await request.json();
+  if (typeof email !== "string" || typeof password !== "string") {
+    return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+  }
+
+  const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
+  const accountKey = hashToken(email.toLowerCase());
+  const [ipOk, accountOk] = await Promise.all([
+    allow(`ip:${ip}`, 20, 900),
+    allow(`acct:${accountKey}`, 5, 900),
+  ]);
+  if (!ipOk || !accountOk) {
+    return NextResponse.json({ error: "Try again later" }, { status: 429 });
+  }
+
+  const { rows } = await db.query(
+    "select id, password_hash from users where email = $1",
+    [email],
+  );
+  const user = rows[0];
+
+  // Always verify, even for unknown accounts, so timing does not leak existence.
+  const valid = await verifyPassword(user?.password_hash ?? DUMMY_HASH, password);
+  if (!user || !valid) {
+    return NextResponse.json({ error: "Invalid email or password" }, { status: 401 });
+  }
+
+  if (needsRehash(user.password_hash)) {
+    await db.query("update users set password_hash = $1 where id = $2", [
+      await hashPassword(password),
+      user.id,
+    ]);
+  }
+
+  await createSession(user.id, {
+    ip,
+    userAgent: request.headers.get("user-agent") ?? undefined,
+  });
+
+  return NextResponse.json({ ok: true });
+}
+```
+
+Reset tokens should be single-use and short-lived. The safest shape is a conditional update that both validates and consumes the token in one statement, so two concurrent requests cannot both succeed. After a reset, delete every session for that user and send a notification email — that is how a victim discovers an account takeover attempt.
+
+```ts
+// lib/password-reset.ts
+import { db } from "./db";
+import { hashPassword } from "./password";
+import { hashToken } from "./session";
+
+export async function consumeReset(token: string, newPassword: string) {
+  const passwordHash = await hashPassword(newPassword);
+  const client = await db.connect();
+
+  try {
+    await client.query("begin");
+
+    const { rows } = await client.query(
+      `update action_tokens
+          set used_at = now()
+        where token_hash = $1
+          and purpose = 'reset_password'
+          and used_at is null
+          and expires_at > now()
+        returning user_id`,
+      [hashToken(token)],
+    );
+
+    const row = rows[0];
+    if (!row) {
+      await client.query("rollback");
+      return false;
+    }
+
+    await client.query(
+      "update users set password_hash = $1, updated_at = now() where id = $2",
+      [passwordHash, row.user_id],
+    );
+
+    // A password change invalidates every existing session.
+    await client.query("delete from sessions where user_id = $1", [row.user_id]);
+    await client.query("commit");
+    return true;
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+```
+
+Verification works the same way with a 24-hour token and a `verify_email` purpose. Gate sensitive actions — changing an email address, inviting teammates, enabling payout details — on `email_verified_at`, not on a client-side flag. Changing an email should require the current password, send confirmation to both the old and new address, and only then update the row.
+
+## Tests that prove the properties
+
+Test security properties, not just happy paths. The tests that catch real regressions assert cookie flags, ensure expired sessions are rejected, prove a reset token cannot be used twice, and confirm that a foreign `Origin` is refused. Mock the database boundary so these run without a full Postgres instance in unit CI, then keep one integration suite against a real database for the SQL itself.
+
+```ts
+// lib/session.test.ts
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const set = vi.fn();
+vi.mock("next/headers", () => ({
+  cookies: async () => ({ set, get: vi.fn(), delete: vi.fn() }),
+}));
+vi.mock("@/lib/db", () => ({ db: { query: vi.fn().mockResolvedValue({ rows: [] }) } }));
+
+import { createSession } from "@/lib/session";
+import { isSameOrigin } from "@/lib/csrf";
+
+describe("session creation", () => {
+  beforeEach(() => set.mockClear());
+
+  it("sets a hardened cookie and returns an opaque 256-bit token", async () => {
+    const token = await createSession("user_1", {});
+
+    expect(token).toHaveLength(43); // 32 bytes, base64url
+    const [name, value, options] = set.mock.calls[0];
+    expect(name).toBe("session");
+    expect(value).toBe(token);
+    expect(options).toMatchObject({
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+      path: "/",
+    });
+  });
+});
+
+describe("CSRF origin check", () => {
+  it("rejects a state-changing request from another origin", () => {
+    process.env.APP_ORIGIN = "https://app.example.com";
+    const request = new Request("https://app.example.com/api/login", {
+      method: "POST",
+      headers: { origin: "https://evil.example" },
+    });
+    expect(isSameOrigin(request)).toBe(false);
+  });
+});
+```
+
+Add these before launch: a test that `readSession` returns null for an expired row, one that `consumeReset` fails on the second call, one that login returns identical bodies for unknown users and wrong passwords, and one that deleting a session makes the old cookie useless.
+
+## Common mistakes
+
+- Storing the session token itself in the database. Hash it; a dump should not be a login.
+- Using `SameSite=None` with `Secure` for convenience and calling it CSRF protection.
+- Checking `Origin` only on the login form, not on every mutation.
+- Returning "no account with that email" from registration or reset.
+- Letting reset tokens live for days or work more than once.
+- Keeping old sessions alive after a password change.
+- Truncating passwords at 72 bytes or lowercasing them before hashing.
+- Logging request bodies, cookies, or reset links.
+- Relying on client-side route guards for authorization.
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Session cookie audit</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 28px; font-family: ui-sans-serif, system-ui, sans-serif; background: #101418; color: #e8edf2; }
+    h1 { font-size: 1.05rem; margin: 0 0 18px; }
+    .panel { border: 1px solid #2a333c; border-radius: 12px; overflow: hidden; background: #161c22; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 16px; border-bottom: 1px solid #222a31; font-size: .87rem; }
+    .row:last-child { border-bottom: 0; }
+    code { font-family: ui-monospace, monospace; color: #9ecbff; font-size: .8rem; }
+    .ok { color: #7ee787; font-weight: 600; font-size: .78rem; letter-spacing: .04em; }
+    .bad { color: #ff7b72; font-weight: 600; font-size: .78rem; letter-spacing: .04em; }
+    .foot { margin-top: 16px; font-size: .78rem; color: #8b98a5; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <h1>What the browser is allowed to know</h1>
+  <div class="panel">
+    <div class="row"><span><code>HttpOnly</code> — scripts cannot read the token</span><span class="ok">REQUIRED</span></div>
+    <div class="row"><span><code>Secure</code> — HTTPS only</span><span class="ok">REQUIRED</span></div>
+    <div class="row"><span><code>SameSite=Lax</code> — no cross-site POSTs</span><span class="ok">REQUIRED</span></div>
+    <div class="row"><span><code>Path=/</code> — no subpath surprises</span><span class="ok">REQUIRED</span></div>
+    <div class="row"><span><code>Max-Age</code> — bounded lifetime</span><span class="ok">REQUIRED</span></div>
+    <div class="row"><span>Token in <code>localStorage</code></span><span class="bad">NEVER</span></div>
+  </div>
+  <p class="foot">Logout deletes the server-side row. Clearing the cookie alone leaves a stolen token valid.</p>
+</body>
+</html>
+```
+
+A custom implementation is finished when every one of those rows is true in the actual response, refused origins are logged, and the reset flow invalidates sessions rather than merely changing a password.

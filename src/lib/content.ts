@@ -4,7 +4,7 @@ import matter from "gray-matter";
 
 const CONTENT_ROOT = path.join(process.cwd(), "content");
 
-export type DocCategory = "Learning Path" | "HTML" | "CSS" | "JavaScript" | "Reference";
+export type DocCategory = "Learning Path" | "HTML" | "CSS" | "JavaScript" | "Auth" | "Reference";
 
 export type Doc = {
   slug: string;
@@ -69,7 +69,9 @@ export const docs: Doc[] = readCollection<Doc>("docs", (data, body, slug) => ({
           ? "CSS"
           : data.category === "JavaScript"
             ? "JavaScript"
-            : "Learning Path",
+            : data.category === "Auth"
+              ? "Auth"
+              : "Learning Path",
   order: typeof data.order === "number" ? data.order : 0,
   body,
 }));

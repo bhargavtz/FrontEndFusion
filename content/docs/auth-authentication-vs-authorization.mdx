@@ -1,0 +1,218 @@
+---
+title: "Authentication vs Authorization"
+description: "Identity answers who you are; authorization answers what you may do with a specific resource — and mixing them up is how privilege bugs ship."
+category: "Auth"
+order: 501
+---
+
+# Authentication vs Authorization
+
+Almost every serious auth bug starts with one sentence: "But the user is logged in."
+
+Being logged in proves identity. It proves nothing about permission. A signed-in user asking for `/invoices/8812` is a *known* user asking for a *specific* object, and those are two separate questions with two separate answers.
+
+---
+
+## The mental model: two gates, not one
+
+Think of a building. Authentication is the front desk checking your ID and giving you a badge. Authorization is the badge opening *this* door on *this* floor at *this* hour. A valid badge that opens the lobby does not open the server room, and a badge that opened the server room yesterday may not open it today.
+
+Three properties follow from that separation:
+
+| Property | Authentication | Authorization |
+| --- | --- | --- |
+| Question | Who is making this request? | May this actor perform this action on this resource? |
+| Input | Credentials, session, token | Identity + action + resource + context |
+| Failure code | `401 Unauthorized` | `403 Forbidden` |
+| Changes when | Login, logout, session expiry | Role change, ownership, tenant, plan, time |
+| Typical storage | Session cookie or token | Roles, policies, relationship tuples, resource rows |
+| Where checked | Once per request, in a trusted layer | Every access to a protected resource |
+
+The failure-code row matters more than it looks. Returning `401` for a permission problem tells an attacker "your session is stale" and pushes clients into a pointless re-login loop. Returning `403` tells the truth: the session is valid, the action is not allowed.
+
+The storage row is where designs break. Authorization data lives *with the resource* — an invoice knows its owner, a document knows its workspace. If your permission logic only consults a global role list, it can never answer "may this user edit *that* draft."
+
+## The second mental model: gate vs guard
+
+Two different mechanisms get called "auth" in a Next.js app, and only one of them is a security boundary.
+
+- **Gate (routing convenience).** Redirect anonymous visitors away from `/dashboard` so they see a sign-in page instead of a broken skeleton. Runs early, cheap, coarse.
+- **Guard (policy enforcement).** Decide, for this request, whether this actor may read or mutate this row. Runs next to the data, after identity is resolved, and can see the resource.
+
+A gate without a guard is a UI preference. Anyone can call the API route directly, replay a fetch from the terminal, or hit a Server Action with a hand-written request. In Next.js 16 the gate file is `proxy.ts` (`middleware.ts` is deprecated and renamed), and the framework's own docs warn that Proxy should not be your only line of defense.
+
+```ts
+// proxy.ts — a gate. Optimistic, cheap, NOT the security boundary.
+import { NextResponse } from 'next/server'
+import type { NextRequest } from 'next/server'
+import { readSessionCookie } from '@/lib/session'
+
+export async function proxy(request: NextRequest) {
+  const hasSession = await readSessionCookie(request)
+
+  if (!hasSession) {
+    const url = new URL('/sign-in', request.url)
+    url.searchParams.set('next', request.nextUrl.pathname)
+    return NextResponse.redirect(url)
+  }
+
+  return NextResponse.next()
+}
+
+export const config = {
+  matcher: ['/dashboard/:path*', '/settings/:path*'],
+}
+```
+
+Note that this checks only *presence* of a cookie, not its validity — and that is fine, because it is a gate. The guard below is what actually decides.
+
+## Enforcing both on the server
+
+A practical shape is one function that resolves identity and one that resolves permission, both callable from Server Components, Route Handlers, and Server Actions.
+
+```ts
+// lib/auth.ts
+import { cookies } from 'next/headers'
+import { redirect } from 'next/navigation'
+import { db } from '@/lib/db'
+import { sha256 } from '@/lib/hash'
+
+export type Actor = {
+  userId: string
+  orgId: string
+  role: 'owner' | 'admin' | 'member'
+}
+
+export async function getActor(): Promise<Actor | null> {
+  const token = (await cookies()).get('session')?.value
+  if (!token) return null
+
+  // deleted rows and expired rows both fail here — that is the revocation path
+  const session = await db.session.findUnique({
+    where: { tokenHash: await sha256(token) },
+    include: { user: true },
+  })
+  if (!session || session.expiresAt < new Date()) return null
+
+  return { userId: session.userId, orgId: session.orgId, role: session.user.role }
+}
+
+export async function requireActor(): Promise<Actor> {
+  const actor = await getActor()
+  if (!actor) redirect('/sign-in')
+  return actor
+}
+```
+
+Authorization then takes the resource as an argument, which is the whole point:
+
+```ts
+// lib/policy.ts
+type Invoice = { ownerId: string; orgId: string; status: 'draft' | 'sent' | 'paid' }
+
+export function canEditInvoice(actor: Actor, invoice: Invoice) {
+  if (invoice.status === 'paid') return false
+  if (invoice.ownerId === actor.userId) return true
+  return actor.role === 'admin' && actor.orgId === invoice.orgId
+}
+```
+
+```ts
+// app/api/invoices/[id]/route.ts
+import { NextResponse } from 'next/server'
+import { getActor } from '@/lib/auth'
+import { canEditInvoice } from '@/lib/policy'
+import { db } from '@/lib/db'
+
+export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }> }) {
+  const actor = await getActor()
+  if (!actor) return NextResponse.json({ error: 'unauthenticated' }, { status: 401 })
+
+  const { id } = await ctx.params
+  const invoice = await db.invoice.findFirst({ where: { id, orgId: actor.orgId } })
+
+  // 404 for "not yours" avoids confirming the row exists at all.
+  if (!invoice) return NextResponse.json({ error: 'not_found' }, { status: 404 })
+  if (!canEditInvoice(actor, invoice)) {
+    return NextResponse.json({ error: 'forbidden' }, { status: 403 })
+  }
+
+  const body = await req.json()
+  return NextResponse.json(await db.invoice.update({ where: { id }, data: body }))
+}
+```
+
+The order — resolve actor, scope the query by tenant, check policy, then mutate — is the load-bearing part. Scoping the `findFirst` by `orgId` means a leaked id from another tenant simply returns nothing.
+
+```html
+<!-- What the difference looks like to a user: same page, three states -->
+<style>
+  body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: #0f1115; color: #e8eaf0; }
+  .wrap { max-width: 560px; margin: 48px auto; padding: 0 20px; }
+  h2 { font-size: 18px; letter-spacing: -0.01em; margin: 0 0 4px; }
+  p.sub { color: #8b93a7; margin: 0 0 22px; font-size: 13px; }
+  .card { border: 1px solid #232838; border-radius: 12px; padding: 18px; background: #151a23; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid #1d2230; font-size: 14px; }
+  .row:last-child { border-bottom: 0; }
+  .tag { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; padding: 3px 8px; border-radius: 999px; }
+  .anon { background: #2a1f22; color: #ff9b9b; }
+  .yes { background: #16301f; color: #74e0a0; }
+  .no { background: #33230f; color: #ffc470; }
+  .btn { background: #3d5afe; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; font-size: 13px; font-weight: 600; }
+  .btn.ghost { background: transparent; border: 1px solid #2b3242; color: #aab2c5; }
+  .code { font-family: ui-monospace, monospace; font-size: 12px; color: #8b93a7; }
+</style>
+
+<div class="wrap">
+  <h2>Invoice #8812</h2>
+  <p class="sub">Same URL, three different outcomes decided on the server.</p>
+
+  <div class="card">
+    <div class="row">
+      <span>Signed in as <span class="code">alice</span></span>
+      <span class="tag yes">200 OK</span>
+    </div>
+    <div class="row">
+      <span>Signed in as <span class="code">bob</span> (other org)</span>
+      <span class="tag no">404 Not found</span>
+    </div>
+    <div class="row">
+      <span>Not signed in</span>
+      <span class="tag anon">401 → /sign-in</span>
+    </div>
+    <div class="row">
+      <span>Actions</span>
+      <span><button class="btn">Edit invoice</button> <button class="btn ghost">Share</button></span>
+    </div>
+  </div>
+</div>
+```
+
+## Security notes
+
+- **Never treat a client-side check as authorization.** Hiding a button, a route guard, or a `<SignedIn>` block changes pixels, not permissions. Every mutation needs a server-side check on the same resource.
+- **Session cookies:** `HttpOnly` so JavaScript cannot read them, `Secure` in production, `SameSite=Lax` by default (`None` only when a cross-site flow genuinely requires it, and then paired with CSRF tokens).
+- **CSRF:** cookie-based sessions are sent automatically by the browser, so state-changing requests need a same-site check or a double-submit CSRF token. Bearer tokens in headers are not CSRF-susceptible in the same way.
+- **Redirect allowlist:** after login, redirect only to same-origin paths you validated. Accepting `?next=https://evil.example` turns your sign-in page into an open redirect that phishes your own users.
+- **Account enumeration:** return the same message and timing for "no such account" and "wrong password". The same applies to password reset — always answer "if that address exists, we sent a link."
+- **Object-level checks (IDOR):** the most common real-world authorization bug is a correct role check with a missing ownership check. Always compare the actor against the resource's owner or tenant.
+- **Fail closed:** an unknown role, a missing policy, or a thrown error should deny access, not allow it.
+
+## Checklist
+
+- [ ] Every protected Route Handler, Server Action, and API route resolves identity from the session, not from a request body.
+- [ ] Every read and write scopes the query by tenant/owner in the `where` clause.
+- [ ] `401` means "no valid identity"; `403` means "identity, but not allowed".
+- [ ] `proxy.ts` gates navigation only, and its matcher excludes `_next/static` and `_next/image`.
+- [ ] Mutations verify CSRF or use a non-cookie credential.
+- [ ] Client-rendered UI state is derived from a server-authoritative value.
+
+## Common mistakes
+
+| Mistake | Consequence | Fix |
+| --- | --- | --- |
+| Checking `if (session)` and stopping there | Any logged-in user can act on any row | Add resource-aware policy checks |
+| Reading `userId` from `req.body` | Trivial impersonation | Read from the verified session only |
+| Filtering by role in the UI only | Direct API calls bypass it | Enforce in the handler, next to the query |
+| `404` vs `403` used interchangeably | Leaks whether an id exists | `404` for "not yours", `403` for "yours but forbidden" |
+| Client-side role flags in a JWT that never re-checks | Stale permissions after a demotion | Short token lifetimes, or look the role up server-side |

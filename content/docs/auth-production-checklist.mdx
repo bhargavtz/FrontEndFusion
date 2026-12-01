@@ -1,0 +1,216 @@
+---
+title: "Auth Production Checklist"
+description: "A practical pre-launch audit for sessions, OAuth, authorization, recovery, error handling, and monitoring."
+category: "Auth"
+order: 514
+---
+
+# Auth Production Checklist
+
+An auth audit is a collection of observable facts, not a reread of the login page. "We used a well-known library" is not a finding. "The response sets `HttpOnly; Secure; SameSite=Lax`, the session row is deleted on logout, and a second use of the reset token fails" is a finding.
+
+Run this audit with two accounts you control, a proxy that lets you edit requests, and an environment that uses production cookie settings. Record the request, the status, the response headers, and the timing for each check. Re-run the audit after any change to auth code, because most regressions here are silent.
+
+## Sessions and cookies
+
+The session is the asset an attacker wants, so every property below should be verified from a real response rather than inferred from configuration.
+
+| Check | Pass condition |
+| --- | --- |
+| Cookie flags | `HttpOnly`, `Secure`, `SameSite=Lax` or `Strict`, `Path=/`, bounded `Max-Age` |
+| Cookie scope | No unintended `Domain`; `__Host-` prefix where compatible |
+| Token storage | Random 128-bit or stronger token; only its hash stored server-side |
+| Rotation | New token at login, password change, and privilege change; old row deleted |
+| Fixation | A token supplied by the client is never accepted as a session |
+| Logout | Server row deleted; replaying the old cookie fails |
+| Expiry | Absolute lifetime plus an idle timeout enforced on read |
+| Revocation | Disabling an account or changing a password kills existing sessions |
+| Caching | Authenticated HTML and JSON sent with `Cache-Control: private, no-store` |
+| Client storage | No session or refresh token in `localStorage` or a readable cookie |
+| CSRF | State-changing requests reject missing or foreign `Origin` |
+| JWTs | Algorithm fixed; `iss`, `aud`, `exp`, `nbf` verified; `alg: none` rejected |
+
+```ts
+// Cookie and cache policy for an authenticated response
+import { NextResponse } from "next/server";
+
+export const SESSION_COOKIE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: "lax" as const,
+  path: "/",
+  maxAge: 60 * 60 * 24 * 7,
+};
+
+export function privateJson(body: unknown, init?: ResponseInit) {
+  const response = NextResponse.json(body, init);
+  response.headers.set("Cache-Control", "private, no-store, max-age=0");
+  response.headers.set("Pragma", "no-cache");
+  response.headers.set("Vary", "Cookie");
+  return response;
+}
+```
+
+Test logout by capturing the cookie before clicking sign out, then replaying it with `curl`. If the request still succeeds, you have a logout that only hides the UI. Test account disable the same way.
+
+## OAuth, OIDC, and SSO
+
+OAuth failures usually come from trusting something the browser can change. The authorization code is exchanged on the server, the `state` is bound to the user's browser, and the ID token is verified against the provider's keys.
+
+- `state` is generated per request, stored in an HttpOnly cookie, and compared before the code exchange.
+- `nonce` is sent and verified for OIDC flows that return an ID token.
+- PKCE is used for public clients; the verifier never reaches the browser history or logs.
+- Redirect URIs match exactly in the provider dashboard — no wildcards on the callback.
+- The code is exchanged server-side with the client secret; tokens never appear in a URL fragment you read later.
+- ID tokens are verified for signature, issuer, audience, expiry, and nonce. Do not decode without verifying.
+- Scopes are minimal; a login flow does not need write access to the user's drive.
+- Account linking by email only happens when the provider asserts the email is verified and your policy allows it.
+- SSO callbacks validate the organization ID from the profile, never the email domain.
+- Provider-initiated logout and local logout both clear the local session.
+
+```ts
+// Verify an ID token against the provider's JWKS
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
+const JWKS = createRemoteJWKSet(new URL(process.env.OIDC_JWKS_URL!));
+
+export async function verifyIdToken(idToken: string, expectedNonce: string) {
+  const { payload } = await jwtVerify(idToken, JWKS, {
+    issuer: process.env.OIDC_ISSUER,
+    audience: process.env.OIDC_CLIENT_ID,
+    algorithms: ["RS256"],
+    clockTolerance: 5,
+  });
+
+  if (payload.nonce !== expectedNonce) throw new Error("Nonce mismatch");
+  if (!payload.sub) throw new Error("Missing subject");
+  return payload;
+}
+```
+
+Then attack your own redirect handling. Every `next`, `returnTo`, and `redirect_uri` needs an allowlist, because a leading slash check does not stop protocol-relative URLs or backslash normalization.
+
+```ts
+const ALLOWED_PATHS = new Set(["/dashboard", "/settings", "/billing"]);
+
+export function safeNext(value: string | null) {
+  if (!value) return "/dashboard";
+  if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    return "/dashboard";
+  }
+  const path = value.split("?")[0];
+  return ALLOWED_PATHS.has(path) ? value : "/dashboard";
+}
+```
+
+## Authorization
+
+Authentication answers who the user is. Authorization answers what this request may touch, and it must be decided on the server for every object, not once per page. Log in as user A, take an ID that belongs to user B, and call the API directly. Then repeat with a different tenant.
+
+- Every database query that returns user data includes a user or tenant predicate.
+- Route handlers and server actions re-check the session; a proxy redirect is a routing hint, not authorization.
+- Roles are read from a trusted store, not from a cookie, header, or client payload.
+- Admin mutations check the role at the moment of the action, not at page render.
+- Mass assignment is blocked: allowlist fields instead of spreading the request body into an update.
+- Impersonation is explicit, audited, time-bounded, and visibly banner-marked.
+- Feature flags and beta routes do not bypass the same checks.
+- Object IDs are unguessable or, better, irrelevant because ownership is enforced.
+
+Add a two-account integration test for the five most sensitive endpoints. It should fail loudly if someone later removes a tenant filter.
+
+## Account recovery
+
+Recovery is the most common takeover path because it bypasses the password entirely. Treat reset links like temporary credentials.
+
+- Reset tokens are at least 128 bits, stored hashed, single-use, and expire in minutes.
+- Consumption is a conditional update, so two concurrent requests cannot both succeed.
+- The link is built from a configured origin, never from the request `Host` header.
+- A successful reset deletes all sessions and sends a notification to the old address.
+- Email changes require the current password, confirmation from both addresses, and a notice to the old one.
+- MFA recovery codes are hashed, single-use, and regenerable only after step-up authentication.
+- Support-assisted recovery has a written identity verification process; no security questions.
+- Invite links are bound to the invited address and expire.
+- Deleted accounts cascade sessions, tokens, and provider links.
+
+If your only recovery path is "email the link", then email account security is your account security. Check SPF, DKIM, and DMARC on the sending domain, and monitor bounces and reset spikes.
+
+## Error handling and enumeration
+
+Attackers learn from differences: status codes, messages, redirects, and response times. Make failure boring and uniform.
+
+- Login returns one message and one status for unknown users and wrong passwords.
+- Registration and reset always answer "if that address exists, we sent a message".
+- Password verification runs against a dummy hash when the user does not exist, so timing does not leak.
+- Rate-limit responses do not reveal whether the account exists.
+- Errors never include stack traces, SQL, tokens, or internal hostnames.
+- Logs record outcomes and request IDs, never passwords, cookies, or full reset links.
+- Validation errors do not echo the submitted password.
+- 404 and 403 are used consistently; a 403 on an object you do not own still confirms it exists.
+
+Test the login timing with a loop of requests. A consistent difference of tens of milliseconds between "unknown user" and "wrong password" is enough to enumerate at scale.
+
+## Monitoring and operations
+
+Controls fail quietly, so instrument the moments that matter. Emit structured events for login success and failure, lockout, reset requested and completed, session revoked, MFA challenge, role change, and admin grant. Hash identifiers where you can, and keep secrets out of every log sink.
+
+Alert on:
+
+- a sharp rise in failed logins for one account or one IP range;
+- a spike in 429 responses, which can mean throttling is working or an attack is underway;
+- a burst of reset requests for one domain;
+- a new admin grant or a role change outside business hours;
+- session creation from a new country immediately after a reset;
+- provider callback errors and signature failures.
+
+Write the incident runbook before you need it: rotate signing keys and client secrets, revoke all sessions and refresh tokens, force resets for affected accounts, preserve logs and timestamps, notify according to policy, then run a blameless review. Rehearse the mass-revocation query in staging — the first time you run it should not be during an incident.
+
+Keep auth dependencies patched, subscribe to their security advisories, and audit the lockfile. A library that was safe at launch can have a critical advisory a month later.
+
+## Launch checklist
+
+| Gate | Pass condition | Blocking |
+| --- | --- | --- |
+| Cookie flags | Header dump shows HttpOnly, Secure, SameSite, Path, Max-Age | Yes |
+| Logout | Replayed old cookie is rejected and the row is gone | Yes |
+| Rotation | Token changes at login and after password change | Yes |
+| Enumeration | Login, register, and reset are indistinguishable | Yes |
+| Reset | Single-use, short expiry, invalidates sessions, notifies owner | Yes |
+| Redirects | Foreign and protocol-relative targets are rejected | Yes |
+| OAuth state | Mismatched state fails before code exchange | Yes |
+| ID token | Signature, issuer, audience, expiry, nonce verified | Yes |
+| Authorization | Two-account and cross-tenant tests pass | Yes |
+| Secrets | No keys in the client bundle, git history, or logs | Yes |
+| Rate limits | Per-IP, per-account, and reset-email caps verified | Yes |
+| Monitoring | Failure, lockout, and reset alerts reach a human | No |
+| Recovery drill | Key rotation and mass revocation rehearsed | No |
+| Dependencies | Auth libraries patched and audited this cycle | No |
+
+A final smoke pass against the deployed environment catches configuration drift that local tests miss.
+
+```bash
+BASE="${BASE:-https://app.example.com}"
+
+# Protected route redirects instead of rendering private content
+curl -s -o /dev/null -w 'protected: %{http_code} -> %{redirect_url}\n' "$BASE/dashboard"
+
+# Inspect session cookie flags on a successful login
+curl -s -D - -o /dev/null -X POST "$BASE/api/login" \
+  -H 'content-type: application/json' -H "origin: $BASE" \
+  -d '{"email":"audit@example.com","password":"correct horse battery staple"}' \
+  | grep -i '^set-cookie'
+
+# Unknown account and wrong password should look the same
+for body in \
+  '{"email":"nobody@example.com","password":"x"}' \
+  '{"email":"real@example.com","password":"wrong"}'; do
+  curl -s -o /dev/null -w '%{http_code} %{time_total}\n' -X POST "$BASE/api/login" \
+    -H 'content-type: application/json' -H "origin: $BASE" -d "$body"
+done
+
+# Cross-origin mutation must be refused
+curl -s -o /dev/null -w 'csrf: %{http_code}\n' -X POST "$BASE/api/login" \
+  -H 'content-type: application/json' -H 'origin: https://evil.example' \
+  -d '{"email":"a@b.c","password":"x"}'
+```
+
+Ship when every blocking row is green and the non-blocking rows have an owner and a date. If a cookie flag or the reset flow is unverified, the launch is a guess, not a decision.

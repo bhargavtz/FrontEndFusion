@@ -1,0 +1,236 @@
+---
+title: "Firebase Authentication"
+description: "Use Firebase Auth for identity, then choose between per-request ID token verification and your own server-side session cookie."
+category: "Auth"
+order: 511
+---
+
+# Firebase Authentication
+
+Firebase Authentication is an identity service, not a session layer. It signs users in on the client, issues short-lived ID tokens, and leaves the question of how your server remembers that user entirely to you. That distinction explains most Firebase bugs in Next.js apps: the client believes the user is signed in while the server render has no idea who they are.
+
+There are two workable shapes. Verify the ID token on every server request — stateless, simple, but the client has to refresh roughly every hour. Or exchange the ID token for a Firebase session cookie, which the Admin SDK can verify on each request and which survives reloads and server rendering. This guide uses the session cookie because it fits the App Router, but the security notes apply to both.
+
+## The token exchange, end to end
+
+Sign-in happens with the client SDK. The client obtains an ID token, posts it to a route handler, and the handler asks the Admin SDK to trade it for a session cookie. From then on the browser holds an opaque cookie and the server verifies it. The ID token never becomes the long-lived credential, and the server never trusts a user object sent from the browser.
+
+Two constraints matter. Session cookies last at most 14 days, and `createSessionCookie` needs a recent ID token — refresh it if the token is more than a few minutes old. If you deploy behind Firebase Hosting, name the cookie `__session`; Hosting strips other cookies before they reach your app.
+
+```ts
+// lib/firebase-admin.ts — server only
+import { getApps, initializeApp, cert } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+
+const app =
+  getApps()[0] ??
+  initializeApp({
+    credential: cert({
+      projectId: process.env.FIREBASE_PROJECT_ID!,
+      clientEmail: process.env.FIREBASE_CLIENT_EMAIL!,
+      // Hosts usually store the key with literal \n sequences
+      privateKey: process.env.FIREBASE_PRIVATE_KEY!.replace(/\\n/g, "\n"),
+    }),
+  });
+
+export const adminAuth = getAuth(app);
+```
+
+The route handler is the trust boundary. It checks the request origin before accepting a token, verifies the token with revocation checking on, and sets a cookie the browser cannot read.
+
+```ts
+// app/api/session/route.ts
+import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { adminAuth } from "@/lib/firebase-admin";
+
+const MAX_AGE_MS = 1000 * 60 * 60 * 24 * 5; // 5 days; 14 is the ceiling
+
+export async function POST(request: Request) {
+  if (request.headers.get("origin") !== process.env.APP_ORIGIN) {
+    return new NextResponse(null, { status: 403 });
+  }
+
+  const { idToken } = await request.json().catch(() => ({}));
+  if (typeof idToken !== "string") {
+    return NextResponse.json({ error: "Missing token" }, { status: 400 });
+  }
+
+  try {
+    await adminAuth.verifyIdToken(idToken, true);
+    const sessionCookie = await adminAuth.createSessionCookie(idToken, {
+      expiresIn: MAX_AGE_MS,
+    });
+
+    (await cookies()).set("__session", sessionCookie, {
+      httpOnly: true,
+      secure: true,
+      sameSite: "lax",
+      path: "/",
+      maxAge: MAX_AGE_MS / 1000,
+    });
+
+    return NextResponse.json({ ok: true });
+  } catch {
+    return NextResponse.json({ error: "Invalid token" }, { status: 401 });
+  }
+}
+```
+
+Reading the session belongs in one function that every server component and route handler calls. Proxy can redirect early, but it must not be the only check: proxy runs before your data layer and cannot prove a session is still valid.
+
+```ts
+// lib/auth.ts
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { adminAuth } from "./firebase-admin";
+
+export async function requireUser() {
+  const token = (await cookies()).get("__session")?.value;
+  if (!token) redirect("/login");
+
+  try {
+    // checkRevoked: true costs one lookup but catches disabled accounts
+    return await adminAuth.verifySessionCookie(token, true);
+  } catch {
+    redirect("/login");
+  }
+}
+```
+
+```ts
+// proxy.ts — optimistic check only
+import { NextResponse, type NextRequest } from "next/server";
+
+export function proxy(request: NextRequest) {
+  if (!request.cookies.has("__session")) {
+    const url = new URL("/login", request.url);
+    url.searchParams.set("next", request.nextUrl.pathname);
+    return NextResponse.redirect(url);
+  }
+  return NextResponse.next();
+}
+
+export const config = { matcher: ["/dashboard/:path*"] };
+```
+
+## Client sign-in and the server handoff
+
+The form below keeps state local, signs in, and exchanges the token immediately. `getIdToken(true)` forces a refresh so the exchange cannot fail because of a stale token. On success it performs a hard navigation, which lets the server render with the new cookie instead of relying on client state.
+
+```tsx
+"use client";
+import { useState } from "react";
+import { getAuth, signInWithEmailAndPassword } from "firebase/auth";
+import { app } from "@/lib/firebase";
+
+export function SignInForm() {
+  const [error, setError] = useState<string | null>(null);
+
+  async function onSubmit(formData: FormData) {
+    setError(null);
+    try {
+      const auth = getAuth(app);
+      const { user } = await signInWithEmailAndPassword(
+        auth,
+        String(formData.get("email")),
+        String(formData.get("password")),
+      );
+      const idToken = await user.getIdToken(true);
+      const res = await fetch("/api/session", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ idToken }),
+      });
+      if (!res.ok) throw new Error("Session exchange failed");
+      window.location.assign("/dashboard");
+    } catch {
+      setError("Email or password is incorrect.");
+    }
+  }
+
+  return (
+    <form action={onSubmit}>
+      <input name="email" type="email" autoComplete="email" required />
+      <input name="password" type="password" autoComplete="current-password" required />
+      <button type="submit">Sign in</button>
+      {error ? <p role="alert">{error}</p> : null}
+    </form>
+  );
+}
+```
+
+## Security notes that decide the design
+
+**Cookies.** `HttpOnly` keeps the session away from injected scripts, `Secure` keeps it off plaintext connections, and `SameSite=Lax` blocks cross-site POSTs while preserving ordinary link navigation. In production you can use a `__Host-` prefixed name, which forces `Secure`, `Path=/`, and no `Domain` attribute — just remember that the prefix only applies to cookies you set yourself, not Firebase's `__session` requirement.
+
+**CSRF.** `SameSite` is the first layer, not the whole answer. Check `Origin` on every state-changing request, including the session exchange and sign-out. Reject a missing or unexpected origin rather than falling back to permissive behaviour.
+
+**Redirects.** The `next` parameter on your login URL is an open-redirect vector. Validate it against an allowlist of app paths; checking only for a leading slash is not enough, because `//evil.example` is a protocol-relative URL and some browsers normalize a backslash into a slash.
+
+**Account enumeration.** Firebase returns deliberately vague errors for bad credentials. Keep it that way: one message for every failed sign-in, a generic response for password reset, and comparable response times whether or not the account exists.
+
+**Authorization.** A verified session proves who the user is, not what they may do. Check roles and tenant membership on the server for every protected read and write. Custom claims are convenient for coarse roles, but they live inside the token until it expires, so use the database for anything that must revoke instantly.
+
+**Revocation.** `verifySessionCookie(token, true)` checks revocation state. When a user changes a password or an admin disables an account, call `adminAuth.revokeRefreshTokens(uid)` and delete any server-side session records you keep.
+
+## Common mistakes
+
+- Treating `onAuthStateChanged` as proof of a server session. It only reflects client state.
+- Sending the ID token to your database or logs. Treat it like a password.
+- Calling `createSessionCookie` with a token older than five minutes; refresh first.
+- Putting roles in a cookie or local storage and reading them on the server as if they were trusted.
+- Relying on proxy alone for authorization; proxy is a routing hint.
+- Forgetting `secure: true`, then wondering why the cookie vanishes on HTTPS behind a proxy.
+- Assuming a cookie set on one host is available on a sibling subdomain.
+
+The demo below makes the split visible: the left pane is short-lived client identity, the right pane is the long-lived server session.
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Firebase identity vs server session</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 28px; font-family: ui-sans-serif, system-ui, sans-serif; background: #0f1720; color: #e6edf3; }
+    h1 { font-size: 1.1rem; margin: 0 0 18px; letter-spacing: .02em; }
+    .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+    .card { border: 1px solid #263340; border-radius: 12px; padding: 18px; background: #141d26; }
+    .card h2 { font-size: .78rem; text-transform: uppercase; letter-spacing: .12em; color: #8aa0b4; margin: 0 0 12px; }
+    .token { font-family: ui-monospace, monospace; font-size: .78rem; padding: 10px; border-radius: 8px; background: #0b1219; color: #7ee787; word-break: break-all; }
+    ul { list-style: none; margin: 14px 0 0; padding: 0; font-size: .86rem; line-height: 1.9; }
+    li::before { content: "✓"; color: #58a6ff; margin-right: 8px; }
+    .warn::before { content: "!"; color: #f0b429; }
+    .note { margin-top: 16px; font-size: .8rem; color: #8aa0b4; }
+  </style>
+</head>
+<body>
+  <h1>Two credentials, two lifetimes</h1>
+  <div class="grid">
+    <section class="card">
+      <h2>Client SDK · ID token</h2>
+      <div class="token">eyJhbGciOiJSUzI1NiIs… · 1 hour</div>
+      <ul>
+        <li>Proves identity to your API</li>
+        <li>Refreshed by the client SDK</li>
+        <li class="warn">Never stored as a session</li>
+      </ul>
+    </section>
+    <section class="card">
+      <h2>Your server · session cookie</h2>
+      <div class="token">__session=opaque… · 5 days</div>
+      <ul>
+        <li>HttpOnly, Secure, SameSite=Lax</li>
+        <li>Verified with the Admin SDK</li>
+        <li class="warn">Revocable per user</li>
+      </ul>
+      <p class="note">The browser never holds a token it can replay elsewhere.</p>
+    </section>
+  </div>
+</body>
+</html>
+```
+
+Before shipping, confirm three things: every protected route calls `requireUser` or an equivalent, revocation is wired to password changes and admin actions, and the `HttpOnly` flag appears in the real response headers rather than only in code.

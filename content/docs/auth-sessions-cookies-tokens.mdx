@@ -1,0 +1,235 @@
+---
+title: "Sessions, Cookies, and Tokens"
+description: "How servers remember you: a session record plus an opaque pointer, a self-contained token, or a hybrid — and the rotation, revocation, and CSRF rules that follow."
+category: "Auth"
+order: 502
+---
+
+# Sessions, Cookies, and Tokens
+
+Every login produces the same thing: a small piece of data the browser sends back on each request so the server does not have to ask "who are you?" again. The design question is *where the truth lives*.
+
+Two answers exist, and everything else is a blend.
+
+- **Server-side session.** The truth is a row in your database. The browser holds an opaque random id that points at it.
+- **Self-contained token (JWT).** The truth travels with the request, signed so it cannot be edited. The server keeps no record.
+
+Pick wrong and you inherit the tradeoff forever: sessions cost a lookup but revoke instantly; tokens cost nothing but cannot be un-issued.
+
+---
+
+## The mental model: pointer vs payload
+
+A session cookie is a **claim ticket**. The number means nothing on its own; the coat check has the coat. Destroy the ticket record and the coat is unreachable — instant revocation, one database write.
+
+A JWT is a **passport stamp**. It carries the claim inside itself, and a guard can verify it without phoning home. That is why it scales to ten thousand edge nodes, and also why a stolen one stays valid until it expires — no one to call.
+
+```text
+Session:  browser ──[ opaque id ]──▶ server ──[ SELECT ]──▶ database
+JWT:      browser ──[ signed claims ]──▶ server (verify signature, done)
+Hybrid:   browser ──[ short JWT + refresh id ]──▶ verify locally, refresh against DB
+```
+
+Three consequences worth internalizing:
+
+1. **Revocation latency.** Session: immediate. JWT: bounded by `exp`. If "log out everywhere" must be instant, you need a server-side component — a denylist, a token version, or a session id inside the token.
+2. **Lookup cost.** Every session request touches the database (or Redis). At high volume, cache the session row with a short TTL and treat the cache as advisory.
+3. **Cookie coupling.** A cookie session is automatically attached by the browser, so CSRF is in scope. A bearer token in an `Authorization` header is not auto-attached, so CSRF is out of scope but XSS becomes fatal.
+
+## Cookie attributes are the security surface
+
+The cookie is not a detail — it is most of the defense. Get these wrong and nothing else matters.
+
+| Attribute | Value | Why |
+| --- | --- | --- |
+| `HttpOnly` | always for session cookies | Blocks `document.cookie` reads, so XSS cannot exfiltrate the session |
+| `Secure` | always in production | Never sent over plain HTTP, prevents downgrade interception |
+| `SameSite` | `Lax` default, `Strict` for admin | `Lax` sends on top-level navigation only; blocks most cross-site POSTs |
+| `SameSite=None` | only with `Secure` + CSRF token | Required for genuine cross-site flows; re-opens CSRF |
+| `Path` | `/` | Restrict to `/api` only if you want the cookie unusable for page requests |
+| `Max-Age` | bounded, e.g. 30 days | `Expires` alone drifts with client clocks |
+| `__Host-` prefix | e.g. `__Host-session` | Browser enforces `Secure`, `Path=/`, and no `Domain` |
+
+That last row is free security. A `__Host-` prefixed cookie cannot be set by a subdomain, which kills cookie-fixation tricks from a compromised sibling host.
+
+## A session implementation that holds up
+
+The minimum viable version: 32 random bytes for the id, store only a hash, rotate on login, expire server-side.
+
+```ts
+// lib/session.ts
+import { cookies } from 'next/headers'
+import { randomBytes, createHash } from 'node:crypto'
+import { db } from '@/lib/db'
+
+const COOKIE = '__Host-session'
+const MAX_AGE = 60 * 60 * 24 * 30
+const hash = (v: string) => createHash('sha256').update(v).digest('hex')
+
+export async function createSession(userId: string) {
+  const token = randomBytes(32).toString('base64url')
+  await db.session.create({
+    data: {
+      id: hash(token),          // store the hash, never the token
+      userId,
+      expiresAt: new Date(Date.now() + MAX_AGE * 1000),
+      userAgent: 'recorded for the device list',
+    },
+  })
+
+  ;(await cookies()).set(COOKIE, token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/',
+    maxAge: MAX_AGE,
+  })
+}
+
+export async function destroySession() {
+  const token = (await cookies()).get(COOKIE)?.value
+  if (token) await db.session.deleteMany({ where: { id: hash(token) } })
+  ;(await cookies()).delete(COOKIE)
+}
+```
+
+Two details that separate this from a toy: the database stores a **hash**, so a leaked dump does not hand out live sessions; and logout **deletes the row**, so the cookie becomes worthless even if an attacker kept a copy.
+
+**Rotation on privilege change** is the rule people skip. On login, on password change, on role change, and on refresh — mint a new id and delete the old one. Otherwise a session fixed before login stays valid after it, which is session fixation.
+
+**Reuse detection for refresh tokens** is the same idea applied to hybrids: keep `tokenId`, `replacedBy`, and `revokedAt`. If a refresh token that was already rotated is presented again, revoke the whole family — that pattern means the token leaked.
+
+## Choosing a shape
+
+| Requirement | Session cookie | JWT access token | Hybrid (short JWT + refresh session) |
+| --- | --- | --- | --- |
+| Instant global logout | Yes | No, unless denylist | Yes, at refresh boundary |
+| Zero DB read per request | No | Yes | Yes, until expiry |
+| Works across many services | Needs shared store | Yes, verify locally | Yes |
+| Revoke one device | Yes, delete row | No | Yes, revoke its refresh id |
+| Large claims (roles, orgs) | Server reads them fresh | Baked in, can go stale | Baked in for minutes |
+| Best for | Monolith, admin panels, most apps | Stateless APIs, service-to-service | Mobile, multi-service products |
+
+The pragmatic default in 2026: **cookie session for the web app**, short-lived JWT only where a service boundary demands statelessness, and a refresh session behind it when tokens must be long-lived.
+
+In Next.js, three ecosystems encode these choices for you:
+
+```ts
+// Auth.js v5 — choose the strategy explicitly
+import NextAuth from 'next-auth'
+import Credentials from 'next-auth/providers/credentials'
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  session: { strategy: 'database' },       // 'jwt' for stateless
+  providers: [Credentials({ /* ... */ })],
+})
+```
+
+```ts
+// Better Auth — cookie sessions by default, with a DB-backed store
+import { betterAuth } from 'better-auth'
+import { nextCookies } from 'better-auth/next-js'
+import { prismaAdapter } from 'better-auth/adapters/prisma'
+import { prisma } from '@/lib/prisma'
+
+export const auth = betterAuth({
+  database: prismaAdapter(prisma, { provider: 'postgresql' }),
+  emailAndPassword: { enabled: true },
+  plugins: [nextCookies()], // lets Server Actions set the session cookie
+})
+```
+
+```ts
+// Better Auth — reading the session on the server
+import { headers } from 'next/headers'
+import { auth } from '@/lib/auth'
+
+const session = await auth.api.getSession({ headers: await headers() })
+if (!session) return new Response('unauthenticated', { status: 401 })
+```
+
+```html
+<!-- Session management UI: revocation is a product feature, not plumbing -->
+<style>
+  body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: #fbfaf8; color: #1b1b1f; }
+  .wrap { max-width: 600px; margin: 44px auto; padding: 0 20px; }
+  h2 { font-size: 17px; margin: 0 0 2px; }
+  .sub { color: #6b6b76; font-size: 13px; margin: 0 0 20px; }
+  .card { border: 1px solid #e4e1db; border-radius: 12px; background: #fff; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 1px solid #f0ede8; }
+  .row:last-child { border-bottom: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #2fbf71; flex: none; }
+  .dot.old { background: #c9c5bd; }
+  .meta { flex: 1; min-width: 0; }
+  .name { font-size: 14px; font-weight: 600; }
+  .when { font-size: 12px; color: #82828d; }
+  .revoke { border: 1px solid #e4e1db; background: #fff; border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+  .revoke:hover { border-color: #c9c5bd; background: #faf8f5; }
+  .danger { margin-top: 16px; width: 100%; border: 1px solid #f0c9c9; color: #b42318; background: #fff5f5; border-radius: 9px; padding: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+</style>
+
+<div class="wrap">
+  <h2>Active sessions</h2>
+  <p class="sub">Each row is a database record. Revoking one deletes it — the cookie dies with it.</p>
+
+  <div class="card">
+    <div class="row">
+      <span class="dot"></span>
+      <div class="meta">
+        <div class="name">Chrome on macOS — this device</div>
+        <div class="when">San Francisco · active now</div>
+      </div>
+    </div>
+    <div class="row">
+      <span class="dot old"></span>
+      <div class="meta">
+        <div class="name">Safari on iPhone</div>
+        <div class="when">Signed in 3 days ago</div>
+      </div>
+      <button class="revoke">Revoke</button>
+    </div>
+    <div class="row">
+      <span class="dot old"></span>
+      <div class="meta">
+        <div class="name">Firefox on Windows</div>
+        <div class="when">Last seen 2 weeks ago</div>
+      </div>
+      <button class="revoke">Revoke</button>
+    </div>
+  </div>
+
+  <button class="danger">Sign out of all devices</button>
+</div>
+```
+
+## Security notes
+
+- **Cookies:** `HttpOnly` + `Secure` + `SameSite=Lax` + `__Host-` prefix. Never store the raw session id in your database, and never log it.
+- **CSRF:** with cookie sessions, protect state-changing routes. `SameSite=Lax` covers most cases; add a double-submit token for `POST`, `PUT`, `PATCH`, `DELETE`, and for any route reachable via a top-level form post.
+- **Tokens in `localStorage` are not safer than cookies.** They are XSS-readable and XSS-writable. If you must use them, keep lifetimes at minutes and use `HttpOnly` refresh cookies.
+- **Account enumeration:** identical responses and comparable timing for unknown email vs wrong password. Do the hash comparison even when the user does not exist (use a dummy hash) to avoid a timing oracle.
+- **Redirect allowlist:** only same-origin relative paths after login. Reject protocol-relative `//evil.example`.
+- **Session rotation:** new id on login, password change, MFA enrollment, and privilege change. Old row deleted, not expired.
+- **Idle vs absolute timeout:** enforce both. Idle timeout kills forgotten laptops; absolute timeout bounds long-lived theft.
+- **`Set-Cookie` on logout must clear the same `Path`/`Domain`** or the browser keeps sending the old value.
+
+## Checklist
+
+- [ ] Session ids are 128+ bits from a CSPRNG, stored hashed.
+- [ ] Cookie carries `HttpOnly`, `Secure`, `SameSite`, and a bounded `Max-Age`.
+- [ ] Logout deletes the server record, not just the cookie.
+- [ ] Rotation happens on every privilege change.
+- [ ] Tokens carry `exp`, `iat`, `iss`, `aud`, and a `kid` for key rotation.
+- [ ] Refresh tokens are single-use with reuse detection.
+- [ ] Users can see and revoke individual sessions.
+
+## Common mistakes
+
+| Mistake | Consequence | Fix |
+| --- | --- | --- |
+| Storing the raw session id | DB leak = mass account takeover | Store `sha256(id)` |
+| Long-lived JWT with roles inside | Demoted admin keeps power for days | Short `exp`, re-check on refresh |
+| `SameSite=None` without CSRF tokens | Cross-site POSTs carry the session | Add tokens or return to `Lax` |
+| Logout that only clears the cookie | Stolen cookie still works | Delete the row server-side |
+| Session id in the URL | Leaks via Referer, history, logs | Cookie or header only |
+| Never rotating after login | Session fixation | Rotate on every privilege change |

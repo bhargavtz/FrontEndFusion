@@ -1,0 +1,236 @@
+---
+title: "RBAC vs ABAC"
+description: "Roles bundle permissions cheaply but cannot express ownership or context — knowing where the boundary is decides whether you ship a policy engine or a role explosion."
+category: "Auth"
+order: 504
+---
+
+# RBAC vs ABAC
+
+Both models answer "may this actor do this thing?" They differ in what they look at.
+
+- **RBAC** looks at the actor: *what role do they hold?*
+- **ABAC** looks at the request: *actor attributes, resource attributes, action, and context.*
+
+RBAC is a lookup table. ABAC is a function. Most production systems need the lookup table first, and a function for the twenty percent of rules the table cannot express.
+
+---
+
+## The mental model: roles are compression, attributes are precision
+
+A role is a **named bundle of permissions**. `admin` decompresses to roughly forty booleans. That compression is why RBAC is easy to reason about and easy to audit — you can print the whole matrix on one page.
+
+Compression is also the failure mode. Consider four natural rules in any SaaS:
+
+1. Members can edit their own drafts.
+2. Managers can edit drafts in their team.
+3. Billing can be viewed by owners and admins.
+4. Nobody can edit a paid invoice.
+
+Rule 1 is not about roles at all — it is about **ownership**. Rule 2 is about **relationship** (team membership). Rule 4 is about **resource state**. Force those into roles and you get `member_own_draft`, `manager_team_draft`, `admin_paid_invoice_viewer`, and a matrix that doubles every time you add a dimension. That is **role explosion**, and it usually ends with someone writing `if (role === 'admin' || userId === doc.ownerId)` inline in twelve places.
+
+The pragmatic shape most teams converge on:
+
+| Layer | Model | Answers |
+| --- | --- | --- |
+| Coarse gate | RBAC | Can this class of user reach this area at all? |
+| Fine decision | ABAC / ReBAC | Can this user act on this specific row right now? |
+| Data layer | RLS or scoped queries | Make it impossible to forget |
+
+## RBAC done properly
+
+Even simple RBAC has three parts, and skipping any of them causes drift: **permissions** (atomic verbs), **roles** (named permission sets), and **assignments** (user to role, usually scoped to an org). Bind to permissions in code, never to role names — otherwise renaming `admin` breaks your app.
+
+```ts
+// lib/rbac.ts
+export const PERMISSIONS = [
+  'invoice:read', 'invoice:write', 'invoice:delete',
+  'member:invite', 'billing:manage', 'settings:manage',
+] as const
+
+export type Permission = (typeof PERMISSIONS)[number]
+export type Role = 'owner' | 'admin' | 'member' | 'viewer'
+
+const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
+  owner: PERMISSIONS,
+  admin: ['invoice:read', 'invoice:write', 'member:invite', 'settings:manage'],
+  member: ['invoice:read', 'invoice:write'],
+  viewer: ['invoice:read'],
+}
+
+export function permissionsFor(role: Role): Set<Permission> {
+  return new Set(ROLE_PERMISSIONS[role] ?? []) // unknown role → empty, fail closed
+}
+
+export function hasPermission(role: Role, permission: Permission) {
+  return permissionsFor(role).has(permission)
+}
+```
+
+An unknown role returns an empty set. That one line prevents the most common escalation: a typo, a null from the database, or a role string from a stale token silently granting full access.
+
+## Layering attributes on top
+
+The policy function takes three arguments — actor, action, resource — and returns a boolean. That signature is what makes ABAC testable: it is a pure function over plain data.
+
+```ts
+// lib/policy.ts
+import { hasPermission, type Permission, type Role } from './rbac'
+
+export type Actor = { userId: string; orgId: string; role: Role; teamIds: string[] }
+export type Invoice = {
+  ownerId: string
+  teamId: string
+  orgId: string
+  status: 'draft' | 'sent' | 'paid'
+  amountCents: number
+}
+
+export function can(actor: Actor, action: Permission, invoice: Invoice): boolean {
+  // 1. Coarse: does the role even carry the verb?
+  if (!hasPermission(actor.role, action)) return false
+
+  // 2. Resource state beats every role
+  if (invoice.status === 'paid' && action !== 'invoice:read') return false
+
+  // 3. Ownership
+  if (invoice.ownerId === actor.userId) return true
+
+  // 4. Relationship: same team, and the role is trusted for writes
+  if (action === 'invoice:write' && actor.teamIds.includes(invoice.teamId)) {
+    return actor.role === 'admin' || actor.role === 'owner'
+  }
+
+  // 5. Everything else: admin within the org only
+  return actor.role === 'admin' && action === 'invoice:read'
+}
+```
+
+Note the ordering: state checks before identity checks, because "paid invoices are immutable" must not be overridable by being the owner. Order is part of the policy, and a test should pin it.
+
+For genuinely relational domains — "can view if they share a document with the owner", "inherits through folder hierarchy" — the model with the best track record is **ReBAC** (Google Zanzibar style): store tuples like `doc:42#viewer@user:alice` and answer queries by graph walk. Reach for it when the question is "is there *any* path from this user to this object?", which RBAC and flat ABAC both answer badly.
+
+## Enforcing where it cannot be forgotten
+
+Policy functions only help if every access path calls them. Two structural defenses close the gaps a code review will miss.
+
+**One choke point above the data layer.** Every query goes through a helper that scopes by tenant and applies the policy:
+
+```ts
+// lib/invoices.ts
+import { db } from '@/lib/db'
+import { can, type Actor } from '@/lib/policy'
+
+export async function getInvoice(actor: Actor, id: string) {
+  const invoice = await db.invoice.findFirst({
+    where: { id, orgId: actor.orgId }, // tenant scope lives in the query
+  })
+  if (!invoice) return null
+  if (!can(actor, 'invoice:read', invoice)) return null // 404, not 403
+  return invoice
+}
+
+export async function deleteInvoice(actor: Actor, id: string) {
+  const invoice = await db.invoice.findFirst({ where: { id, orgId: actor.orgId } })
+  if (!invoice || !can(actor, 'invoice:delete', invoice)) {
+    throw new Error('not_found')
+  }
+  return db.invoice.delete({ where: { id } })
+}
+```
+
+**A database backstop for the paths you will forget.** With Postgres (Supabase, Neon, RDS) row-level security makes the rule true even for a hand-written query in a script:
+
+```sql
+-- Supabase / Postgres: defense in depth under the app layer
+alter table invoices enable row level security;
+
+create policy "read own org invoices"
+  on invoices for select
+  using (
+    org_id = (auth.jwt() ->> 'org_id')::uuid
+    and (
+      owner_id = auth.uid()
+      or (auth.jwt() ->> 'role') in ('owner', 'admin')
+    )
+  );
+
+create policy "write drafts in own org"
+  on invoices for update
+  using (
+    org_id = (auth.jwt() ->> 'org_id')::uuid
+    and status <> 'paid'
+  )
+  with check (org_id = (auth.jwt() ->> 'org_id')::uuid);
+```
+
+RLS is not a substitute for application policy — it cannot see your team graph — but it converts "developer forgot the filter" from a breach into a bug report.
+
+```html
+<!-- The permission matrix, rendered from the same data the server uses -->
+<style>
+  body { margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: #fff; color: #16181d; }
+  .wrap { max-width: 640px; margin: 44px auto; padding: 0 20px; }
+  h2 { font-size: 17px; margin: 0 0 4px; }
+  .sub { color: #70737c; font-size: 13px; margin: 0 0 20px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #eceef2; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #8a8d96; font-weight: 600; }
+  td.c { text-align: center; width: 72px; }
+  .y { color: #12805c; font-weight: 700; }
+  .n { color: #c8ccd4; }
+  .owned { background: #f5fbf8; }
+  .note { margin-top: 16px; font-size: 12px; color: #70737c; border-left: 2px solid #d7dae0; padding-left: 10px; }
+</style>
+
+<div class="wrap">
+  <h2>invoice:write — who passes?</h2>
+  <p class="sub">Same verb, four roles, plus two attribute rules the role table cannot express.</p>
+
+  <table>
+    <thead>
+      <tr><th>Role</th><th class="c">Draft</th><th class="c">Sent</th><th class="c">Paid</th><th class="c">Not theirs</th></tr>
+    </thead>
+    <tbody>
+      <tr class="owned"><td>Owner (own invoice)</td><td class="c y">yes</td><td class="c y">yes</td><td class="c n">no</td><td class="c n">—</td></tr>
+      <tr><td>Admin (same org)</td><td class="c y">yes</td><td class="c y">yes</td><td class="c n">no</td><td class="c n">no</td></tr>
+      <tr><td>Member (own)</td><td class="c y">yes</td><td class="c y">yes</td><td class="c n">no</td><td class="c n">no</td></tr>
+      <tr><td>Viewer</td><td class="c n">no</td><td class="c n">no</td><td class="c n">no</td><td class="c n">no</td></tr>
+    </tbody>
+  </table>
+
+  <p class="note">The Paid column is a resource-state rule: it overrides ownership, and it lives in one function, not four conditionals.</p>
+</div>
+```
+
+## Security notes
+
+- **Deny by default.** Every policy function starts from `false` and adds allowances. A missing case must mean "no", never "yes".
+- **Check the resource, not just the role.** The overwhelming majority of real authorization bugs are horizontal: object-level access control missing while the vertical role check passes. Always compare actor to owner/tenant/team.
+- **403 vs 404.** Returning `403` on a resource in another tenant confirms the id exists. Return `404` for anything outside the actor's scope; reserve `403` for "in your scope, not permitted."
+- **Don't leak the policy.** Error messages should say "not allowed", not "requires role `billing:manage`" — that is a map for enumeration.
+- **Server-side only.** A client-side `can()` may be used for affordances, never for enforcement. Ship the same function to the client only as a rendering hint, and treat a forged one as harmless.
+- **Cache carefully.** Caching permissions without invalidation means a removed admin keeps power. Version the cache by role assignment, or keep TTLs under a minute.
+- **Audit privilege changes.** Log who granted what to whom. A role escalation is the most valuable log line in the system when investigating an incident.
+- **Separate the "acting as" concern.** Impersonation must be explicit, logged, read-only where possible, and short-lived — never just a `userId` override in a query param.
+
+## Checklist
+
+- [ ] Code checks permissions, never role name strings.
+- [ ] Every policy function is pure and unit-tested against a table of cases.
+- [ ] Resource state (archived, paid, locked) is checked before ownership.
+- [ ] Ownership and tenant are part of the query `where`, not a post-filter.
+- [ ] Unknown role, missing policy, or thrown error denies access.
+- [ ] Cross-tenant reads return `404`.
+- [ ] A database-level backstop (RLS) exists where the stack supports it.
+
+## Common mistakes
+
+| Mistake | Consequence | Fix |
+| --- | --- | --- |
+| Role checks inline in handlers | Inconsistent rules, silent gaps | One `can()` used everywhere |
+| One role per dimension (`admin_billing_team_a`) | Unmaintainable role matrix | Permissions + attribute rules |
+| Fetching by id then filtering in memory | Row already loaded; easy to leak | Scope in the `where` clause |
+| Trusting a client-side role claim | Trivial escalation | Re-derive role server-side |
+| No default-deny branch | New resource types are open | Start from `false` |
+| Unversioned permission cache | Stale privilege after revocation | Invalidate on assignment change |

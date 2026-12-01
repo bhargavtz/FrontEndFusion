@@ -1,0 +1,240 @@
+---
+title: "Authentication with Clerk"
+description: "Drop hosted sign-in, session management, and user profile UI into the Next.js App Router with Clerk, then enforce access on the server."
+category: "Auth"
+order: 507
+---
+
+# Authentication with Clerk
+
+Clerk moves identity out of your database entirely. Users, password hashes, MFA factors, OAuth links, and session tokens live in Clerk; your app receives a short-lived signed session token and a `userId`. The trade is the mirror image of a self-hosted library: almost no schema or crypto to maintain, but your `user` data is remote, and every authorization decision must still happen in your code.
+
+## The mental model
+
+Three layers, each with a clear owner:
+
+- **`ClerkProvider`** wraps the app and hydrates client-side session state. It needs the publishable key, which is safe to ship.
+- **`clerkMiddleware()`** runs on every matched request, validates the session token, and attaches auth state to the request. It does **not** protect anything by default.
+- **`auth()` from `@clerk/nextjs/server`** is the per-request read. `userId === null` means anonymous.
+
+The key habit: `<SignedIn>` and `<UserButton>` are presentation. They can be wrong (stale cache, crafted DOM), so never let them stand in for a server check.
+
+## Wire it into the App Router
+
+```bash
+npm install @clerk/nextjs
+```
+
+```bash
+# .env.local  (keys from the Clerk dashboard)
+NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_...
+CLERK_SECRET_KEY=sk_test_...
+NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in
+NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
+```
+
+Wrap the tree once, in the root layout:
+
+```tsx
+// app/layout.tsx
+import { ClerkProvider } from "@clerk/nextjs";
+import type { ReactNode } from "react";
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <ClerkProvider>
+      <html lang="en">
+        <body>{children}</body>
+      </html>
+    </ClerkProvider>
+  );
+}
+```
+
+Next.js 16 renamed the middleware file to `proxy.ts`. Protect by matcher, not by hope:
+
+```ts
+// proxy.ts
+import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
+
+const isProtected = createRouteMatcher(["/dashboard(.*)", "/api/private(.*)"]);
+
+export default clerkMiddleware(async (auth, req) => {
+  if (isProtected(req)) await auth.protect();
+});
+
+export const config = {
+  matcher: ["/((?!_next|.*\\..*).*)", "/(api|trpc)(.*)"],
+};
+```
+
+Two ways to read the session. Client components use prebuilt control components or the `useUser` hook:
+
+```tsx
+// app/page.tsx (server component — these are client components used as children)
+import { SignedIn, SignedOut, SignInButton, UserButton } from "@clerk/nextjs";
+
+export default function Home() {
+  return (
+    <header>
+      <SignedOut>
+        <SignInButton mode="modal" />
+      </SignedOut>
+      <SignedIn>
+        <UserButton />
+      </SignedIn>
+    </header>
+  );
+}
+```
+
+Server code uses `auth()`. Note that `redirectToSignIn()` preserves the current path so users land back where they started:
+
+```tsx
+// app/dashboard/page.tsx
+import { auth, currentUser } from "@clerk/nextjs/server";
+
+export default async function Dashboard() {
+  const { userId, redirectToSignIn } = await auth();
+  if (!userId) return redirectToSignIn();
+
+  // currentUser() calls Clerk's Backend API — use it only when you need profile fields
+  const user = await currentUser();
+
+  return <p>Signed in as {user?.primaryEmailAddress?.emailAddress}</p>;
+}
+```
+
+For route handlers and server actions, the same call gates writes. Never accept a `userId` from the request body:
+
+```ts
+// app/api/notes/route.ts
+import { auth } from "@clerk/nextjs/server";
+import { NextResponse } from "next/server";
+
+export async function POST(req: Request) {
+  const { userId } = await auth();
+  if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+
+  const body = await req.json();
+  const note = await db.note.create({ data: { ...body, ownerId: userId } });
+  return NextResponse.json(note);
+}
+```
+
+Optionally mount the prebuilt pages so Clerk hosts the whole flow:
+
+```tsx
+// app/sign-in/[[...sign-in]]/page.tsx
+import { SignIn } from "@clerk/nextjs";
+
+export default function Page() {
+  return <SignIn />;
+}
+```
+
+## Session-aware UI
+
+This demo mirrors the prebuilt `<SignIn />` card and the signed-in `<UserButton />` popover. Toggle the state to see both surfaces.
+
+```html
+<div class="shell">
+  <div class="card" id="card">
+    <p class="brand">Acme Inc</p>
+    <h1>Sign in to Acme</h1>
+    <p class="sub">Welcome back! Please sign in to continue.</p>
+
+    <div class="social">
+      <button class="sbtn">Google</button>
+      <button class="sbtn">GitHub</button>
+    </div>
+
+    <div class="or"><span>or</span></div>
+
+    <label for="email">Email address</label>
+    <input id="email" type="email" value="bhargav@example.com" />
+    <label for="pw">Password</label>
+    <input id="pw" type="password" value="••••••••••" />
+
+    <button class="cont" id="signin">Continue</button>
+    <p class="sec">Secured by <b>Clerk</b> · Development instance</p>
+  </div>
+
+  <div class="card user" id="user" hidden>
+    <div class="row">
+      <span class="av">BT</span>
+      <div><p class="nm">Bhargav T.</p><p class="em">bhargav@example.com</p></div>
+      <span class="dot" title="active"></span>
+    </div>
+    <ul>
+      <li>Manage account</li>
+      <li>Create organization</li>
+      <li class="danger" id="out">Sign out</li>
+    </ul>
+    <p class="sec">sessionId: sess_2wQ… · expires in 60s, auto-renewed</p>
+  </div>
+</div>
+
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f4f4f5;
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#18181b}
+  .card{width:min(360px,92vw);background:#fff;border:1px solid #e4e4e7;border-radius:14px;padding:26px;
+    box-shadow:0 1px 2px rgba(0,0,0,.05),0 16px 36px -28px rgba(0,0,0,.6)}
+  .brand{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#71717a;margin:0 0 14px}
+  h1{font-size:20px;margin:0 0 6px;letter-spacing:-.01em}
+  .sub{font-size:13px;color:#71717a;margin:0 0 20px}
+  .social{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .sbtn{padding:9px;border:1px solid #e4e4e7;border-radius:8px;background:#fff;font-size:13px;font-weight:600;
+    cursor:pointer}
+  .sbtn:hover{background:#fafafa}
+  .or{display:flex;align-items:center;gap:10px;margin:16px 0;color:#a1a1aa;font-size:11px}
+  .or::before,.or::after{content:"";flex:1;height:1px;background:#e4e4e7}
+  label{display:block;font-size:12px;font-weight:600;margin:10px 0 5px}
+  input{width:100%;box-sizing:border-box;padding:9px 11px;border:1px solid #e4e4e7;border-radius:8px;
+    font-size:13px;outline:none}
+  input:focus{border-color:#18181b;box-shadow:0 0 0 3px rgba(24,24,27,.08)}
+  .cont{width:100%;margin-top:18px;padding:10px;border:0;border-radius:8px;background:#18181b;color:#fff;
+    font-size:13px;font-weight:600;cursor:pointer}
+  .cont:hover{background:#000}
+  .sec{font-size:11px;color:#a1a1aa;text-align:center;margin:16px 0 0}
+  .row{display:flex;align-items:center;gap:10px;padding-bottom:14px;border-bottom:1px solid #f4f4f5}
+  .av{display:grid;place-items:center;width:38px;height:38px;border-radius:50%;background:#e4e4e7;
+    font-weight:700;font-size:12px}
+  .nm{margin:0;font-size:13px;font-weight:600}
+  .em{margin:2px 0 0;font-size:11px;color:#71717a}
+  .dot{width:8px;height:8px;border-radius:50%;background:#22c55e;margin-left:auto}
+  ul{list-style:none;margin:8px 0 0;padding:0}
+  li{padding:9px 6px;font-size:13px;border-radius:6px;cursor:pointer}
+  li:hover{background:#fafafa}
+  li.danger{color:#dc2626}
+</style>
+
+<script>
+  document.getElementById("signin").addEventListener("click", () => {
+    document.getElementById("card").hidden = true;
+    document.getElementById("user").hidden = false;
+  });
+  document.getElementById("out").addEventListener("click", () => {
+    document.getElementById("card").hidden = false;
+    document.getElementById("user").hidden = true;
+  });
+</script>
+```
+
+## Security notes and common mistakes
+
+- **`clerkMiddleware()` protects nothing on its own.** Routes are public until you call `auth.protect()` or check `userId` in the page. This is the single most common Clerk vulnerability in shipped apps.
+- **Never trust `useUser().user.id` for authorization.** It is client state. The server must call `auth()` — or, for machine clients, verify the session JWT against Clerk's JWKS.
+- **`currentUser()` is a Backend API call** with latency and rate limits. Cache the fields you need in your own database via a webhook (`user.created`, `user.updated`) instead of calling it on every render.
+- **Middleware matchers must cover API routes.** A matcher that excludes `/(api|trpc)(.*)` leaves route handlers reachable even when the UI hides them.
+- **`redirectToSignIn({ returnBackUrl })` should stay same-origin.** Passing an unvalidated URL from a query string is an open redirect.
+- **Session tokens are short-lived by design** (about 60 seconds, refreshed automatically). Do not stash them in `localStorage` or copy them into your own long-lived cookie.
+- **Use Clerk's organizations for tenancy** instead of adding an `orgId` column you enforce inconsistently; `auth().orgId` is already signed into the token.
+
+### Checklist
+
+- Every private route appears in `createRouteMatcher`, including API handlers.
+- Server components guard with `auth()`, not with `<SignedIn>`.
+- Webhook endpoint verifies the Svix signature before writing users to your database.
+- Sign-in and sign-up URLs set in env so `<SignInButton>` does not fall back to hosted pages unexpectedly.
+- Test with a stale tab: sign out in another tab, then perform a mutation and confirm it returns 401.

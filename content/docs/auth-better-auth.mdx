@@ -1,0 +1,247 @@
+---
+title: "Authentication with Better Auth"
+description: "Own your auth stack: run email/password and OAuth sessions inside a Next.js App Router app with Better Auth, and authorize every request on the server."
+category: "Auth"
+order: 506
+---
+
+# Authentication with Better Auth
+
+Better Auth makes the opposite bet from a hosted identity provider: users, sessions, and linked accounts live in *your* database, and the library is code you import rather than a service you call. That trade buys real ownership — you can join the `user` table to `orders` in a single query and migrate schema on your own schedule — at the cost of running the tables, the secrets, and the deploy yourself.
+
+## The mental model
+
+Three moving parts, and knowing which one runs where prevents most bugs.
+
+- **Server instance** (`lib/auth.ts`) — owns the tables (`user`, `session`, `account`, `verification`), hashes passwords, signs cookies. Server-only.
+- **Handler route** (`app/api/auth/[...all]/route.ts`) — one catch-all that serves sign-in, OAuth callback, sign-out, and session endpoints.
+- **Client** (`lib/auth-client.ts`) — a typed wrapper for browser calls plus a `useSession` hook.
+
+The session is a signed cookie carrying a session token. The browser is never a source of truth about identity: for anything that grants access or reads private rows, re-read the session on the server with `auth.api.getSession`.
+
+## Wire it into the App Router
+
+```bash
+npm install better-auth
+npx @better-auth/cli@latest migrate   # creates the auth tables
+```
+
+```bash
+# .env.local
+BETTER_AUTH_SECRET=          # openssl rand -base64 32
+BETTER_AUTH_URL=http://localhost:3000
+DATABASE_URL=postgres://...
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+```
+
+```ts
+// lib/auth.ts
+import { betterAuth } from "better-auth";
+import { nextCookies } from "better-auth/next-js";
+import { Pool } from "pg";
+
+export const auth = betterAuth({
+  database: new Pool({ connectionString: process.env.DATABASE_URL }),
+  emailAndPassword: { enabled: true },
+  socialProviders: {
+    github: {
+      clientId: process.env.GITHUB_CLIENT_ID!,
+      clientSecret: process.env.GITHUB_CLIENT_SECRET!,
+    },
+  },
+  // must be the last plugin so it can attach Set-Cookie in server actions
+  plugins: [nextCookies()],
+});
+```
+
+```ts
+// app/api/auth/[...all]/route.ts
+import { toNextJsHandler } from "better-auth/next-js";
+import { auth } from "@/lib/auth";
+
+export const { GET, POST } = toNextJsHandler(auth);
+```
+
+```ts
+// lib/auth-client.ts
+import { createAuthClient } from "better-auth/react";
+
+export const authClient = createAuthClient({
+  baseURL: process.env.NEXT_PUBLIC_APP_URL, // omit when same origin
+});
+
+export const { signIn, signOut, useSession } = authClient;
+```
+
+Now the two directions of a session read. In a client component, the hook re-renders on sign-in and sign-out:
+
+```tsx
+"use client";
+import { authClient } from "@/lib/auth-client";
+
+export function LoginPanel() {
+  const { data: session, isPending } = authClient.useSession();
+
+  if (isPending) return <p>Checking session…</p>;
+
+  if (!session) {
+    return (
+      <button
+        onClick={() =>
+          authClient.signIn.social({ provider: "github", callbackURL: "/dashboard" })
+        }
+      >
+        Continue with GitHub
+      </button>
+    );
+  }
+
+  return (
+    <div>
+      <p>Signed in as {session.user.email}</p>
+      <button onClick={() => authClient.signOut({ fetchOptions: { onSuccess: () => location.reload() } })}>
+        Sign out
+      </button>
+    </div>
+  );
+}
+```
+
+On the server, read the same cookie and redirect before rendering anything sensitive. `getSession` verifies the signature and loads the session row — it is the authorization check, not a UI hint:
+
+```tsx
+// app/dashboard/page.tsx
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { auth } from "@/lib/auth";
+
+export default async function Dashboard() {
+  const session = await auth.api.getSession({ headers: await headers() });
+  if (!session) redirect("/login");
+
+  return <p>Welcome back, {session.user.name ?? session.user.email}</p>;
+}
+```
+
+Next.js 16 uses `proxy.ts` rather than `middleware.ts`. Better Auth exposes `getSessionCookie` for a cheap optimistic redirect — it only checks that a cookie is present, so treat it as a UX shortcut and still verify in the page or action:
+
+```ts
+// proxy.ts
+import { NextResponse, type NextRequest } from "next/server";
+import { getSessionCookie } from "better-auth/cookies";
+
+export default function proxy(request: NextRequest) {
+  if (!getSessionCookie(request)) {
+    return NextResponse.redirect(new URL("/login", request.url));
+  }
+  return NextResponse.next();
+}
+
+export const config = { matcher: ["/dashboard/:path*"] };
+```
+
+## Session-aware UI
+
+The demo below shows the two states a Better Auth client renders. The buttons simulate a successful provider callback; in the real app they call `signIn.social` and the session cookie arrives from the handler route.
+
+```html
+<div class="card">
+  <div class="head">
+    <span class="mark">b</span>
+    <strong>better-auth</strong>
+    <span class="chip" id="chip">Signed out</span>
+  </div>
+
+  <section id="out">
+    <p class="lede">Pick a provider. The callback writes a signed session cookie.</p>
+    <button class="btn solid" data-p="github">Continue with GitHub</button>
+    <button class="btn" data-p="google">Continue with Google</button>
+    <p class="foot">HttpOnly · SameSite=Lax · 7-day session</p>
+  </section>
+
+  <section id="in" hidden>
+    <div class="who">
+      <span class="av">BT</span>
+      <div><p class="nm">Bhargav T.</p><p class="em">bhargav@example.com</p></div>
+    </div>
+    <dl class="rows">
+      <div><dt>Provider</dt><dd id="prov">github</dd></div>
+      <div><dt>Session</dt><dd>active</dd></div>
+      <div><dt>Expires</dt><dd>7 days</dd></div>
+    </dl>
+    <button class="btn ghost" id="signout">Sign out</button>
+  </section>
+</div>
+
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 15% 0%,#eef2ff,#f8fafc 62%);
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#0f172a}
+  .card{width:min(380px,92vw);background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:20px;
+    box-shadow:0 18px 40px -26px rgba(15,23,42,.5)}
+  .head{display:flex;align-items:center;gap:10px;margin-bottom:18px;font-size:14px}
+  .mark{display:grid;place-items:center;width:26px;height:26px;border-radius:8px;background:#0f172a;color:#fff;
+    font-weight:700;font-size:13px}
+  .chip{margin-left:auto;font-size:11px;padding:3px 9px;border-radius:999px;background:#f1f5f9;color:#475569;
+    border:1px solid #e2e8f0}
+  .chip.on{background:#ecfdf5;color:#047857;border-color:#a7f3d0}
+  .lede{font-size:13px;line-height:1.55;color:#475569;margin:0 0 14px}
+  .btn{display:block;width:100%;padding:11px;border-radius:10px;border:1px solid #e2e8f0;background:#fff;
+    font-size:13px;font-weight:600;color:#0f172a;cursor:pointer;margin-bottom:9px;transition:.15s}
+  .btn:hover{border-color:#c7d2fe;background:#f8faff}
+  .btn.solid{background:#4f46e5;border-color:#4f46e5;color:#fff}
+  .btn.solid:hover{background:#4338ca}
+  .btn.ghost{color:#475569;margin-top:14px}
+  .foot{margin:12px 0 0;font-size:11px;color:#94a3b8;text-align:center}
+  .who{display:flex;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid #f1f5f9}
+  .av{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;background:#eef2ff;color:#4338ca;
+    font-weight:700;font-size:13px}
+  .nm{margin:0;font-size:14px;font-weight:600}
+  .em{margin:2px 0 0;font-size:12px;color:#64748b}
+  .rows{margin:0;display:grid;gap:8px;padding-top:14px}
+  .rows div{display:flex;justify-content:space-between;font-size:12px}
+  .rows dt{color:#64748b}
+  .rows dd{margin:0;font-weight:600;text-transform:capitalize}
+</style>
+
+<script>
+  const chip = document.getElementById("chip");
+  const out = document.getElementById("out");
+  const inn = document.getElementById("in");
+
+  document.querySelectorAll("[data-p]").forEach((b) => {
+    b.addEventListener("click", () => {
+      document.getElementById("prov").textContent = b.dataset.p;
+      out.hidden = true;
+      inn.hidden = false;
+      chip.textContent = "Signed in";
+      chip.classList.add("on");
+    });
+  });
+
+  document.getElementById("signout").addEventListener("click", () => {
+    out.hidden = false;
+    inn.hidden = true;
+    chip.textContent = "Signed out";
+    chip.classList.remove("on");
+  });
+</script>
+```
+
+## Security notes and common mistakes
+
+- **`BETTER_AUTH_SECRET` is the whole ballgame.** Anyone holding it can forge a session cookie. Use 32+ random bytes, keep it out of client bundles, and rotate by invalidating sessions.
+- **`nextCookies()` must be last** in the `plugins` array, otherwise `Set-Cookie` from server actions and route handlers is dropped and users appear signed out after a successful login.
+- **`getSessionCookie` does not verify anything.** It reads cookie presence. Use it for redirects in `proxy.ts`; use `auth.api.getSession` before returning private data.
+- **Set `trustedOrigins`** when you run on multiple domains or behind a proxy. Without a correct `BETTER_AUTH_URL`, OAuth callbacks and CSRF origin checks fail with confusing 403s.
+- **`cookieCache` is an optimization with a staleness window.** A cached session cannot see a revocation until it expires; keep `maxAge` short for admin or billing routes.
+- **Verify email before trusting it.** `emailAndPassword.enabled` alone does not confirm ownership; wire `emailVerification` and gate sensitive actions on `user.emailVerified`.
+- **Rate limiting is on by default only for some storage backends.** In serverless or multi-instance deployments, point `rateLimit.storage` at a shared store so limits are not per-lambda.
+
+### Checklist
+
+- Auth tables migrated and committed to your migration pipeline, not created ad hoc in production.
+- OAuth callback URLs registered exactly (`/api/auth/callback/github`) for every environment.
+- A server-side `getSession` guard exists on each private page **and** each mutating server action.
+- Sign-out clears the cookie server-side; test it in a second tab.
+- Session revocation tested: delete the `session` row and confirm the next request is anonymous.

@@ -1,0 +1,277 @@
+---
+title: "Authentication with Auth.js (NextAuth v5)"
+description: "Use next-auth v5 in the Next.js App Router: one config file, one catch-all route, JWT or database sessions, and server-side authorization that holds."
+category: "Auth"
+order: 509
+---
+
+# Authentication with Auth.js (NextAuth v5)
+
+Auth.js is the lowest-abstraction option that still handles the hard parts of OAuth. You declare providers in one file, and it gives you the authorization-code flow, state and PKCE, cookie encryption, and CSRF protection for credentials sign-in. It owns no data unless you attach an adapter — by default your session lives entirely in an encrypted JWT cookie.
+
+That default is the crux. A JWT session is stateless and fast; it also cannot be revoked before it expires. A database session is a row you can delete; it costs a lookup per request and cannot be used with the Credentials provider.
+
+## The mental model
+
+In v5 everything is exported from a single `auth.ts`:
+
+- `handlers` mounts `/api/auth/*` (sign-in, callback, sign-out, session, CSRF).
+- `auth()` reads the session in server components, route handlers, and server actions.
+- `signIn()` / `signOut()` are server actions; the client gets its own pair from `next-auth/react`.
+- `authorized` callback is what `proxy.ts` uses to decide whether a request proceeds.
+
+The important boundary: `useSession()` is a convenience for rendering. Anything that touches data calls `auth()` on the server.
+
+## Wire it into the App Router
+
+```bash
+npm install next-auth@beta
+npx auth secret        # writes AUTH_SECRET to .env.local
+```
+
+```bash
+# .env.local
+AUTH_SECRET=            # 32+ random bytes
+AUTH_GITHUB_ID=
+AUTH_GITHUB_SECRET=
+AUTH_URL=http://localhost:3000   # needed when not on Vercel
+AUTH_TRUST_HOST=true             # behind a proxy / container
+```
+
+One config, four exports. Add the `authorized` callback now so `proxy.ts` can protect routes without duplicating logic:
+
+```ts
+// auth.ts
+import NextAuth from "next-auth";
+import GitHub from "next-auth/providers/github";
+
+export const { handlers, signIn, signOut, auth } = NextAuth({
+  providers: [GitHub],
+  session: { strategy: "jwt", maxAge: 60 * 60 * 24 * 7 },
+  callbacks: {
+    authorized({ auth, request: { nextUrl } }) {
+      const signedIn = Boolean(auth?.user);
+      const isPrivate = nextUrl.pathname.startsWith("/dashboard");
+      if (isPrivate) return signedIn;
+      return true;
+    },
+  },
+});
+```
+
+```ts
+// app/api/auth/[...nextauth]/route.ts
+import { handlers } from "@/auth";
+
+export const { GET, POST } = handlers;
+```
+
+```ts
+// proxy.ts — Next.js 16 name for middleware
+export { auth as proxy } from "@/auth";
+
+export const config = {
+  matcher: ["/((?!api|_next/static|_next/image|favicon.ico).*)"],
+};
+```
+
+Reading the session on the server. `auth()` returns `null` when anonymous, so guard before use — and guard again inside every mutation, because a proxy matcher is not a substitute for an in-handler check:
+
+```tsx
+// app/dashboard/page.tsx
+import { redirect } from "next/navigation";
+import { auth } from "@/auth";
+
+export default async function Dashboard() {
+  const session = await auth();
+  if (!session?.user) redirect("/api/auth/signin");
+
+  return <p>Signed in as {session.user.email}</p>;
+}
+```
+
+```ts
+// app/actions/notes.ts
+"use server";
+import { auth } from "@/auth";
+import { revalidatePath } from "next/cache";
+
+export async function createNote(formData: FormData) {
+  const session = await auth();
+  if (!session?.user?.id) throw new Error("Unauthorized");
+
+  await db.note.create({
+    data: { title: String(formData.get("title")), ownerId: session.user.id },
+  });
+  revalidatePath("/dashboard");
+}
+```
+
+Server actions for sign-in and sign-out, and a client provider for the rest of the tree:
+
+```tsx
+// app/login/page.tsx
+import { signIn } from "@/auth";
+
+export default function Login() {
+  return (
+    <form
+      action={async () => {
+        "use server";
+        await signIn("github", { redirectTo: "/dashboard" });
+      }}
+    >
+      <button type="submit">Sign in with GitHub</button>
+    </form>
+  );
+}
+```
+
+```tsx
+// app/providers.tsx
+"use client";
+import { SessionProvider } from "next-auth/react";
+import type { ReactNode } from "react";
+
+export function Providers({ children }: { children: ReactNode }) {
+  return <SessionProvider>{children}</SessionProvider>;
+}
+```
+
+```tsx
+"use client";
+import { signIn, signOut, useSession } from "next-auth/react";
+
+export function AuthButtons() {
+  const { data: session, status } = useSession();
+  if (status === "loading") return <span>…</span>;
+  if (!session) return <button onClick={() => signIn("github")}>Sign in</button>;
+  return (
+    <div>
+      <span>{session.user?.name}</span>
+      <button onClick={() => signOut({ redirectTo: "/" })}>Sign out</button>
+    </div>
+  );
+}
+```
+
+To move to database sessions, add an adapter and switch the strategy. Note the tradeoff explicitly: **Credentials providers only work with JWT sessions**, so pick one model per app:
+
+```ts
+// auth.ts (excerpt)
+import { PrismaAdapter } from "@auth/prisma-adapter";
+import { prisma } from "@/lib/prisma";
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  adapter: PrismaAdapter(prisma),
+  session: { strategy: "database" },
+  providers: [GitHub],
+});
+```
+
+## Session-aware UI
+
+The demo walks the three `useSession` statuses — `loading`, `unauthenticated`, `authenticated` — and shows the shape Auth.js hands your components.
+
+```html
+<div class="panel">
+  <div class="top">
+    <span class="logo">next-auth</span>
+    <div class="tabs">
+      <button data-s="loading">loading</button>
+      <button data-s="unauthenticated" class="on">signed out</button>
+      <button data-s="authenticated">signed in</button>
+    </div>
+  </div>
+
+  <div class="body">
+    <div class="view" id="loading">
+      <span class="spinner"></span>
+      <p class="msg">Resolving session…</p>
+      <pre>{ status: "loading", data: null }</pre>
+    </div>
+
+    <div class="view" id="unauthenticated" hidden>
+      <p class="msg">You are not signed in. The proxy matcher would redirect this route.</p>
+      <button class="cta">Sign in with GitHub</button>
+      <pre>{ status: "unauthenticated", data: null }</pre>
+    </div>
+
+    <div class="view" id="authenticated" hidden>
+      <div class="user">
+        <span class="av">BT</span>
+        <div><p class="nm">Bhargav Thummar</p><p class="em">bhargav@example.com</p></div>
+      </div>
+      <pre>{
+  user: { name: "Bhargav Thummar", email: "bhargav@example.com" },
+  expires: "2026-12-08T10:24:00.000Z"
+}</pre>
+      <button class="cta ghost">Sign out</button>
+    </div>
+  </div>
+</div>
+
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#fafaf9;
+    font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color:#1c1917}
+  .panel{width:min(430px,94vw);background:#fff;border:1px solid #e7e5e4;border-radius:14px;
+    box-shadow:0 24px 50px -34px rgba(28,25,23,.55);overflow:hidden}
+  .top{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid #f5f5f4}
+  .logo{font-family:ui-monospace,monospace;font-size:12px;font-weight:700;color:#57534e}
+  .tabs{margin-left:auto;display:flex;gap:4px;background:#f5f5f4;padding:3px;border-radius:8px}
+  .tabs button{border:0;background:transparent;font-size:11px;font-weight:600;color:#78716c;
+    padding:5px 8px;border-radius:6px;cursor:pointer}
+  .tabs button.on{background:#fff;color:#1c1917;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+  .body{padding:22px}
+  .msg{font-size:13px;line-height:1.6;color:#78716c;margin:0 0 14px}
+  pre{background:#1c1917;color:#e7e5e4;font-family:ui-monospace,monospace;font-size:11px;
+    line-height:1.7;padding:14px;border-radius:10px;margin:16px 0 0;overflow-x:auto;white-space:pre-wrap}
+  .cta{width:100%;padding:11px;border:0;border-radius:9px;background:#1c1917;color:#fff;
+    font-size:13px;font-weight:600;cursor:pointer}
+  .cta.ghost{background:#fff;color:#57534e;border:1px solid #e7e5e4;margin-top:12px}
+  .cta.ghost:hover{background:#fafaf9}
+  .spinner{display:block;width:18px;height:18px;border-radius:50%;border:2px solid #e7e5e4;
+    border-top-color:#1c1917;animation:spin .7s linear infinite;margin-bottom:12px}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .user{display:flex;align-items:center;gap:12px}
+  .av{display:grid;place-items:center;width:40px;height:40px;border-radius:50%;background:#f5f5f4;
+    font-weight:700;font-size:12px;color:#57534e}
+  .nm{margin:0;font-size:14px;font-weight:600}
+  .em{margin:2px 0 0;font-size:12px;color:#a8a29e}
+</style>
+
+<script>
+  const tabs = document.querySelectorAll("[data-s]");
+  const views = { loading: "loading", unauthenticated: "unauthenticated", authenticated: "authenticated" };
+
+  tabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      tabs.forEach((t) => t.classList.remove("on"));
+      tab.classList.add("on");
+      Object.entries(views).forEach(([key, id]) => {
+        document.getElementById(id).hidden = key !== tab.dataset.s;
+      });
+    });
+  });
+</script>
+```
+
+## Security notes and common mistakes
+
+- **`AUTH_SECRET` is mandatory in production.** Without it, v5 derives a secret at build time — the build works, then every deploy invalidates sessions. Set it once and keep it stable.
+- **`trustHost` is a security decision.** Enable it only when a trusted proxy sets the host header. Otherwise a spoofed `Host` can change callback URLs and cookie domains.
+- **A JWT session cannot be revoked.** Deleting the user row leaves the cookie valid until `maxAge`. For "sign out everywhere" or bans, use the database strategy or add a `sessionVersion` claim you bump and compare.
+- **Validate `redirectTo`.** Auth.js checks same-origin by default; if you pass through a `callbackUrl` query parameter, keep the relative-path rule enforced rather than allowing absolute URLs.
+- **Account linking is opt-in for a reason.** `allowDangerousEmailAccountLinking` trusts the provider's email. Only enable it for providers that verify emails and never for a provider you do not control.
+- **Credentials + database sessions is unsupported.** If you use the Credentials provider you are on JWT, and password hashing (Argon2id or bcrypt) is your responsibility.
+- **The proxy matcher is not authorization.** It is a fast redirect layer. Every server action and route handler that mutates data must call `auth()` itself.
+- **Excluding `api` from the matcher is fine** — `/api/auth/*` must remain reachable — but then each API route needs its own session check.
+
+### Checklist
+
+- `AUTH_SECRET`, `AUTH_URL`, and provider credentials set for every environment.
+- Callback URL registered exactly: `http://localhost:3000/api/auth/callback/github`.
+- `authorized` callback covers every private prefix, not just `/dashboard`.
+- Server actions call `auth()` before writing, even on protected pages.
+- Session strategy chosen deliberately: JWT for scale and Credentials, database for revocation.
+- Sign-out verified to clear the cookie (`__Secure-authjs.session-token` in production).
